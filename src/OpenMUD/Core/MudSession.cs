@@ -19,6 +19,7 @@ public sealed class MudSession : IAsyncDisposable
     public Guid Id { get; } = Guid.NewGuid();
     public string Name { get; }
     public bool IsConnected { get; private set; }
+    public bool ServerEcho => _telnet.ServerEcho;
 
     public MudSession(string name, string host, int port, Func<MudEvent, ValueTask> emit)
     {
