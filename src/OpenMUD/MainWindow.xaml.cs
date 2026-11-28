@@ -96,6 +96,7 @@ public partial class MainWindow : Window
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
         _profiles.AddRange(await _profileStore.LoadAsync());
+        ProfileBox.ItemsSource = _profiles;
         StatusText.Text = "Готово. Для подключения укажите адрес и порт.";
         await _scripts.StartAsync();
     }
@@ -109,7 +110,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var name = string.IsNullOrWhiteSpace(NameBox.Text) ? $"{host}:{port}" : NameBox.Text.Trim();
+        var name = string.IsNullOrWhiteSpace(ProfileBox.Text) ? $"{host}:{port}" : ProfileBox.Text.Trim();
         SessionViewModel? viewModel = null;
         var logDirectory = Path.Combine(ProfileStore.AppDirectory, "logs");
         Directory.CreateDirectory(logDirectory);
@@ -125,7 +126,16 @@ public partial class MainWindow : Window
         var session = new MudSession(name, host, port, async mudEvent =>
         {
             if (mudEvent.Kind == MudEventKind.Message)
+            {
                 await viewModel!.LogAsync(mudEvent.Text);
+                await _scripts.DispatchEventAsync("message", viewModel.Id, mudEvent.Text);
+            }
+            else if (mudEvent.Kind == MudEventKind.Connected)
+                await _scripts.DispatchEventAsync("connected", viewModel!.Id, mudEvent.Text);
+            else if (mudEvent.Kind == MudEventKind.Disconnected)
+                await _scripts.DispatchEventAsync("disconnected", viewModel!.Id, mudEvent.Text);
+            else if (mudEvent.Kind == MudEventKind.Gmcp)
+                await _scripts.DispatchEventAsync("gmcp", viewModel!.Id, mudEvent.Text);
             await _uiQueue.Writer.WriteAsync(new QueuedUiEvent(viewModel!.Id, mudEvent));
         });
         viewModel = new SessionViewModel(name, session, writer);
@@ -136,7 +146,6 @@ public partial class MainWindow : Window
         try
         {
             await session.ConnectAsync();
-            await _scripts.DispatchEventAsync("connected", session.Id, name);
         }
         catch (Exception ex) when (ex is SocketException or OperationCanceledException or InvalidOperationException)
         {
@@ -160,7 +169,6 @@ public partial class MainWindow : Window
                 vm.History.Enqueue(item);
                 while (vm.History.Count > 2500) vm.History.Dequeue();
                 if (SessionList.SelectedItem == vm) AppendMessage(item);
-                _ = _scripts.DispatchEventAsync("message", vm.Id, item.Text);
                 if (!announced && (DateTime.UtcNow - _lastAnnouncement).TotalMilliseconds > 300)
                 {
                     Announce(item.Text);
@@ -176,9 +184,6 @@ public partial class MainWindow : Window
                     AppendStatus(item.Text, item.Kind == MudEventKind.Error);
                     StatusText.Text = item.Text;
                 }
-                if (item.Kind == MudEventKind.Connected) _ = _scripts.DispatchEventAsync("connected", vm.Id, item.Text);
-                else if (item.Kind == MudEventKind.Disconnected) _ = _scripts.DispatchEventAsync("disconnected", vm.Id, item.Text);
-                else if (item.Kind == MudEventKind.Gmcp) _ = _scripts.DispatchEventAsync("gmcp", vm.Id, item.Text);
             }
         }
     }
@@ -226,6 +231,15 @@ public partial class MainWindow : Window
         var peer = UIElementAutomationPeer.FromElement(LiveAnnouncement)
                    ?? UIElementAutomationPeer.CreatePeerForElement(LiveAnnouncement);
         peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+    }
+
+    private void ProfileBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (ProfileBox.SelectedItem is ServerProfile profile)
+        {
+            HostBox.Text = profile.Host;
+            PortBox.Text = profile.Port.ToString();
+        }
     }
 
     private void SessionList_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -289,6 +303,13 @@ public partial class MainWindow : Window
         try
         {
             await vm.Session.SendTextAsync(transformed.Text);
+            if (!vm.Session.ServerEcho)
+            {
+                var echo = "> " + transformed.Text;
+                await vm.LogAsync(echo);
+                await _uiQueue.Writer.WriteAsync(new QueuedUiEvent(vm.Id,
+                    new MudEvent(MudEventKind.Message, echo, [new AnsiSegment(echo, 0x8EC07C, false)])));
+            }
             await _scripts.DispatchEventAsync("command", vm.Id, transformed.Text);
         }
         catch (Exception ex) when (ex is SocketException or InvalidOperationException or OperationCanceledException)
@@ -322,6 +343,7 @@ public partial class MainWindow : Window
         try
         {
             await _profileStore.SaveAsync(_profiles);
+            ProfileBox.Items.Refresh();
             StatusText.Text = "Профиль сохранён.";
         }
         catch (IOException ex) { StatusText.Text = $"Не удалось сохранить профиль: {ex.Message}"; }
