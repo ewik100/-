@@ -25,14 +25,14 @@
           <ComboBox x:Name="ProfileBox" Height="32" IsEditable="True" DisplayMemberPath="Name" SelectionChanged="ProfileBox_SelectionChanged" AutomationProperties.Name="Профиль подключения"/>
         </StackPanel>
         <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Bottom" Margin="0,0,8,0">
-          <Button Content="Подключить" Width="112" Height="32" Margin="0,0,6,0" Click="Connect_Click" AutomationProperties.Name="Создать подключение к MUD-серверу"/>
+          <Button Content="Подключить" Width="112" Height="32" Margin="0,0,6,0" Click="Connect_Click" AutomationProperties.Name="Создать подключение к MUD-серверу" AutomationProperties.HelpText="Открывает соединение с указанным сервером."/>
           <Button Content="Отключить" Width="92" Height="32" Click="Disconnect_Click" AutomationProperties.Name="Отключить текущую сессию"/>
         </StackPanel>
-        <Button Grid.Column="4" Content="Сохранить профиль" Height="32" Padding="10,0" VerticalAlignment="Bottom" Click="SaveProfile_Click"/>
+        <Button Grid.Column="4" Content="Сохранить профиль" Height="32" Padding="10,0" VerticalAlignment="Bottom" Click="SaveProfile_Click" AutomationProperties.Name="Сохранить профиль подключения"/>
       </Grid>
     </Border>
     <StatusBar DockPanel.Dock="Bottom" Background="#FF202733" Foreground="#FFEAF0F6">
-      <StatusBarItem><TextBlock x:Name="StatusText" Text="Готово"/></StatusBarItem>
+      <StatusBarItem><TextBlock x:Name="StatusText" Text="Готово" AutomationProperties.Name="Состояние клиента"/></StatusBarItem>
       <Separator/>
       <StatusBarItem><TextBlock Text="Доступность: стандартные Windows UIA-контролы"/></StatusBarItem>
       <TextBlock x:Name="LiveAnnouncement" Visibility="Visible" Width="1" Height="1" Opacity="0.01" Focusable="False" AutomationProperties.Name="Последнее сообщение сервера" AutomationProperties.LiveSetting="Polite"/>
@@ -54,12 +54,12 @@
                      Foreground="#FFEAF0F6" BorderBrush="#FF354252" BorderThickness="1"
                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
                      FontFamily="Consolas" FontSize="14" AutomationProperties.Name="История сообщений MUD"
-                     AutomationProperties.HelpText="История сообщений выбранного подключения. Новые сообщения также передаются через live region."/>
+                     AutomationProperties.HelpText="История сообщений выбранного подключения. Используйте стрелки, Page Up, Page Down, Home и End для перемещения по тексту. Ctrl+R повторяет последнее сообщение." IsTabStop="True"/>
         <DockPanel Grid.Row="1" Margin="0,8,0,0">
           <TextBlock DockPanel.Dock="Top" Text="Команда (Enter — отправить; Ctrl+Tab — переключить подключение)" Margin="0,0,0,4"/>
           <TextBox x:Name="InputBox" MinHeight="42" Padding="8" AcceptsReturn="False" VerticalContentAlignment="Center"
                    KeyDown="InputBox_KeyDown" AutomationProperties.Name="Поле ввода команды для MUD"
-                   AutomationProperties.HelpText="Введите команду и нажмите Enter."/>
+                   AutomationProperties.HelpText="Введите команду и нажмите Enter. Ctrl+стрелка вверх и Ctrl+стрелка вниз не используются; стрелки вверх и вниз перебирают историю команд."/>
         </DockPanel>
       </Grid>
     </Grid>
