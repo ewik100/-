@@ -31,3 +31,4 @@ sub on_timer { }
 # mud_alias('^l$', 'look');
 # mud_alias('^k (.+)$', 'kill $1');
 # mud_timer(15, $event->{session}, 'heartbeat');
+1;
