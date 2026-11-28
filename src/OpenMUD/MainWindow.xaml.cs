@@ -74,6 +74,7 @@ public partial class MainWindow : Window
     private readonly List<ServerProfile> _profiles = [];
     private readonly DispatcherTimer _flushTimer;
     private DateTime _lastAnnouncement = DateTime.MinValue;
+    private string _lastMessageText = "";
     private bool _closing;
     private readonly List<string> _commandHistory = [];
     private int _commandHistoryIndex;
@@ -226,6 +227,7 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(text)) return;
         var value = text.Trim();
         if (value.Length > 320) value = value[..320];
+        _lastMessageText = value;
         LiveAnnouncement.Text = value;
         _lastAnnouncement = DateTime.UtcNow;
         var peer = UIElementAutomationPeer.FromElement(LiveAnnouncement)
@@ -351,12 +353,45 @@ public partial class MainWindow : Window
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Tab)
+        if (Keyboard.Modifiers == ModifierKeys.None && e.Key == Key.F6)
+        {
+            FocusNextRegion();
+            e.Handled = true;
+        }
+        else if (Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && e.Key == Key.Tab)
+        {
+            if (_sessions.Count > 1)
+                SessionList.SelectedIndex = (SessionList.SelectedIndex - 1 + _sessions.Count) % _sessions.Count;
+            e.Handled = true;
+        }
+        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Tab)
         {
             if (_sessions.Count > 1)
                 SessionList.SelectedIndex = (SessionList.SelectedIndex + 1) % _sessions.Count;
             e.Handled = true;
         }
+        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.R)
+        {
+            if (!string.IsNullOrWhiteSpace(_lastMessageText)) Announce(_lastMessageText);
+            else StatusText.Text = "Пока нет сообщений для повтора.";
+            e.Handled = true;
+        }
+        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.L)
+        {
+            Output.Focus();
+            e.Handled = true;
+        }
+        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.I)
+        {
+            InputBox.Focus();
+            e.Handled = true;
+        }
+        else if (Keyboard.Modifiers == ModifierKeys.Alt && e.Key == Key.D1) { HostBox.Focus(); e.Handled = true; }
+        else if (Keyboard.Modifiers == ModifierKeys.Alt && e.Key == Key.D2) { PortBox.Focus(); e.Handled = true; }
+        else if (Keyboard.Modifiers == ModifierKeys.Alt && e.Key == Key.D3) { ProfileBox.Focus(); e.Handled = true; }
+        else if (Keyboard.Modifiers == ModifierKeys.Alt && e.Key == Key.D4) { SessionList.Focus(); e.Handled = true; }
+        else if (Keyboard.Modifiers == ModifierKeys.Alt && e.Key == Key.D5) { Output.Focus(); e.Handled = true; }
+        else if (Keyboard.Modifiers == ModifierKeys.Alt && e.Key == Key.D6) { InputBox.Focus(); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.W)
         {
             Disconnect_Click(this, new RoutedEventArgs());
@@ -365,10 +400,17 @@ public partial class MainWindow : Window
         else if (e.Key == Key.F1)
         {
             MessageBox.Show(this,
-                "OpenMUD — доступный MUD-клиент.\n\nEnter — отправить команду.\nCtrl+Tab — следующее подключение.\nCtrl+W — отключить выбранную сессию.\n\nЖурналы: AppData\\Roaming\\OpenMUD\\logs. Профили: profiles.json. Perl-скрипт: AppData\\Roaming\\OpenMUD\\scripts\\main.pl.",
+                "OpenMUD — доступный MUD-клиент для NVDA.\n\nEnter — отправить команду.\nF6 — перейти к следующей области.\nAlt+1…6 — адрес, порт, профиль, подключения, история, ввод.\nCtrl+Tab / Ctrl+Shift+Tab — следующее / предыдущее подключение.\nCtrl+L — перейти к истории. Ctrl+I — перейти к вводу. Ctrl+R — повторить последнее сообщение.\nCtrl+W — отключить выбранную сессию.\n\nЖурналы: AppData\\Roaming\\OpenMUD\\logs. Профили: profiles.json. Perl-скрипт: AppData\\Roaming\\OpenMUD\\scripts\\main.pl.",
                 "Справка OpenMUD", MessageBoxButton.OK, MessageBoxImage.Information);
             e.Handled = true;
         }
+    }
+
+    private void FocusNextRegion()
+    {
+        UIElement[] regions = [HostBox, PortBox, ProfileBox, SessionList, Output, InputBox];
+        var current = Array.FindIndex(regions, element => element.IsKeyboardFocusWithin);
+        regions[(current + 1) % regions.Length].Focus();
     }
 
     private void HandleScriptAction(JsonElement action)
