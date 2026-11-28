@@ -336,7 +336,7 @@ public partial class MainWindow : Window
             StatusText.Text = "Укажите корректные адрес и порт.";
             return;
         }
-        var name = string.IsNullOrWhiteSpace(NameBox.Text) ? $"{host}:{port}" : NameBox.Text.Trim();
+        var name = string.IsNullOrWhiteSpace(ProfileBox.Text) ? $"{host}:{port}" : ProfileBox.Text.Trim();
         var index = _profiles.FindIndex(p => p.Host.Equals(host, StringComparison.OrdinalIgnoreCase) && p.Port == port);
         var profile = new ServerProfile(name, host, port);
         if (index >= 0) _profiles[index] = profile; else _profiles.Add(profile);
