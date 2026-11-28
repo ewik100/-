@@ -1,0 +1,210 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+
+namespace OpenMUD.Scripting;
+
+public sealed record PerlInputResult(bool Handled, string Text);
+
+public sealed class PerlScriptEngine : IAsyncDisposable
+{
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<PerlInputResult>> _inputRequests = new();
+    private Process? _process;
+    private Task? _stdoutTask;
+    private Task? _stderrTask;
+
+    public event Action<string>? StatusChanged;
+    public event Action<JsonElement>? ActionReceived;
+    public bool IsRunning => _process is { HasExited: false };
+
+    public async Task StartAsync(CancellationToken token = default)
+    {
+        var perl = FindPerl();
+        if (perl is null)
+        {
+            StatusChanged?.Invoke("Perl runtime не найден — скрипты отключены.");
+            return;
+        }
+
+        var baseDir = AppContext.BaseDirectory;
+        var host = Path.Combine(baseDir, "scripts", "host.pl");
+        if (!File.Exists(host))
+        {
+            StatusChanged?.Invoke("Не найден файл scripts/host.pl.");
+            return;
+        }
+
+        var scriptDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OpenMUD", "scripts");
+        Directory.CreateDirectory(scriptDirectory);
+        var userScript = Path.Combine(scriptDirectory, "main.pl");
+        if (!File.Exists(userScript))
+        {
+            var sample = Path.Combine(baseDir, "scripts", "example.pl");
+            if (File.Exists(sample)) File.Copy(sample, userScript, false);
+        }
+
+        var info = new ProcessStartInfo
+        {
+            FileName = perl,
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            WorkingDirectory = scriptDirectory,
+            StandardInputEncoding = new UTF8Encoding(false),
+            StandardOutputEncoding = new UTF8Encoding(false),
+            StandardErrorEncoding = new UTF8Encoding(false)
+        };
+        info.ArgumentList.Add(host);
+        info.ArgumentList.Add(userScript);
+
+        try
+        {
+            _process = Process.Start(info) ?? throw new InvalidOperationException("Не удалось запустить Perl.");
+            _stdoutTask = ReadStdoutAsync(_process, token);
+            _stderrTask = ReadStderrAsync(_process, token);
+            StatusChanged?.Invoke("Perl scripting активен.");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
+        {
+            StatusChanged?.Invoke($"Perl не запущен: {ex.Message}");
+        }
+
+        await Task.CompletedTask;
+    }
+
+    public async Task DispatchEventAsync(string eventName, Guid sessionId, string text)
+    {
+        if (!IsRunning) return;
+        await WriteEventAsync(new { @event = eventName, session = sessionId.ToString("D"), text });
+    }
+
+    public async Task<PerlInputResult> TransformInputAsync(Guid sessionId, string text, TimeSpan? timeout = null)
+    {
+        if (!IsRunning) return new PerlInputResult(false, text);
+        var id = Guid.NewGuid().ToString("N");
+        var completion = new TaskCompletionSource<PerlInputResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_inputRequests.TryAdd(id, completion)) return new PerlInputResult(false, text);
+
+        try
+        {
+            await WriteEventAsync(new { @event = "input", requestId = id, session = sessionId.ToString("D"), text });
+            return await completion.Task.WaitAsync(timeout ?? TimeSpan.FromMilliseconds(350));
+        }
+        catch (TimeoutException) { return new PerlInputResult(false, text); }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException)
+        {
+            return new PerlInputResult(false, text);
+        }
+        finally { _inputRequests.TryRemove(id, out _); }
+    }
+
+    private async Task WriteEventAsync(object payload)
+    {
+        var process = _process;
+        if (process is null || process.HasExited) return;
+        await _writeLock.WaitAsync();
+        try
+        {
+            await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(payload));
+            await process.StandardInput.FlushAsync();
+        }
+        finally { _writeLock.Release(); }
+    }
+
+    private async Task ReadStdoutAsync(Process process, CancellationToken token)
+    {
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                var line = await process.StandardOutput.ReadLineAsync();
+                if (line is null) break;
+                try
+                {
+                    using var document = JsonDocument.Parse(line);
+                    var root = document.RootElement.Clone();
+                    var type = root.TryGetProperty("type", out var value) ? value.GetString() : "";
+                    if (type == "input_result")
+                    {
+                        var id = root.TryGetProperty("requestId", out var idValue) ? idValue.GetString() : null;
+                        if (id is not null && _inputRequests.TryGetValue(id, out var tcs))
+                        {
+                            var handled = root.TryGetProperty("handled", out var handledValue) && handledValue.GetBoolean();
+                            var rewritten = root.TryGetProperty("text", out var textValue) ? textValue.GetString() ?? "" : "";
+                            tcs.TrySetResult(new PerlInputResult(handled, rewritten));
+                        }
+                    }
+                    else ActionReceived?.Invoke(root);
+                }
+                catch (JsonException) { StatusChanged?.Invoke("Perl host прислал некорректное JSON-сообщение."); }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            StatusChanged?.Invoke($"Perl output остановлен: {ex.Message}");
+        }
+    }
+
+    private async Task ReadStderrAsync(Process process, CancellationToken token)
+    {
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                var line = await process.StandardError.ReadLineAsync();
+                if (line is null) break;
+                StatusChanged?.Invoke("Perl: " + line);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException) { }
+    }
+
+    private static string? FindPerl()
+    {
+        var candidates = new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, "perl", "bin", "perl.exe"),
+            Path.Combine(AppContext.BaseDirectory, "perl", "perl", "bin", "perl.exe"),
+            Path.Combine(AppContext.BaseDirectory, "perl.exe")
+        };
+        foreach (var candidate in candidates)
+            if (File.Exists(candidate)) return candidate;
+
+        var path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                var candidate = Path.Combine(directory.Trim('"'), "perl.exe");
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch (ArgumentException) { }
+        }
+        return null;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            if (_process is { HasExited: false })
+            {
+                await _process.StandardInput.WriteLineAsync("{\"event\":\"shutdown\"}");
+                _process.StandardInput.Close();
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await _process.WaitForExitAsync(timeout.Token);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException or ObjectDisposedException) { }
+        finally
+        {
+            _process?.Dispose();
+            _writeLock.Dispose();
+        }
+    }
+}

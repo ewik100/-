@@ -1,0 +1,405 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
+using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+using OpenMUD.Core;
+using OpenMUD.Scripting;
+
+namespace OpenMUD;
+
+public partial class MainWindow : Window
+{
+    private sealed record QueuedUiEvent(Guid SessionId, MudEvent Event);
+
+    private sealed class SessionViewModel : INotifyPropertyChanged
+    {
+        private string _displayName;
+        public Guid Id { get; }
+        public MudSession Session { get; }
+        public Queue<MudEvent> History { get; } = new();
+        public StreamWriter? LogWriter { get; }
+        public SemaphoreSlim LogLock { get; } = new(1, 1);
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        public string DisplayName
+        {
+            get => _displayName;
+            set { _displayName = value; OnPropertyChanged(); }
+        }
+
+        public SessionViewModel(string name, MudSession session, StreamWriter? logWriter)
+        {
+            Id = session.Id; Session = session; LogWriter = logWriter; _displayName = name;
+        }
+
+        public async Task LogAsync(string text)
+        {
+            if (LogWriter is null) return;
+            await LogLock.WaitAsync();
+            try { await LogWriter.WriteLineAsync(text); }
+            catch (IOException) { }
+            finally { LogLock.Release(); }
+        }
+
+        public async Task CloseLogAsync()
+        {
+            if (LogWriter is null) return;
+            await LogLock.WaitAsync();
+            try { await LogWriter.FlushAsync(); await LogWriter.DisposeAsync(); }
+            catch (IOException) { }
+            finally { LogLock.Release(); LogLock.Dispose(); }
+        }
+
+        private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    }
+
+    private readonly ObservableCollection<SessionViewModel> _sessions = [];
+    private readonly Channel<QueuedUiEvent> _uiQueue = Channel.CreateBounded<QueuedUiEvent>(
+        new BoundedChannelOptions(8192) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true, SingleWriter = false });
+    private readonly ProfileStore _profileStore = new();
+    private readonly PerlScriptEngine _scripts = new();
+    private readonly List<ServerProfile> _profiles = [];
+    private readonly DispatcherTimer _flushTimer;
+    private DateTime _lastAnnouncement = DateTime.MinValue;
+    private bool _closing;
+    private readonly List<string> _commandHistory = [];
+    private int _commandHistoryIndex;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        SessionList.ItemsSource = _sessions;
+        AutomationProperties.SetLiveSetting(LiveAnnouncement, AutomationLiveSetting.Polite);
+        AutomationProperties.SetName(LiveAnnouncement, "Последнее сообщение сервера");
+        _flushTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
+        _flushTimer.Tick += (_, _) => DrainUiQueue();
+        _flushTimer.Start();
+        _scripts.StatusChanged += message => Dispatcher.BeginInvoke(() => StatusText.Text = message);
+        _scripts.ActionReceived += HandleScriptAction;
+        Loaded += MainWindow_Loaded;
+        InputBox.Focus();
+    }
+
+    private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
+    {
+        _profiles.AddRange(await _profileStore.LoadAsync());
+        StatusText.Text = "Готово. Для подключения укажите адрес и порт.";
+        await _scripts.StartAsync();
+    }
+
+    private async void Connect_Click(object sender, RoutedEventArgs e)
+    {
+        var host = HostBox.Text.Trim();
+        if (host.Length == 0 || !int.TryParse(PortBox.Text, out var port) || port is < 1 or > 65535)
+        {
+            StatusText.Text = "Проверьте адрес и порт (1–65535).";
+            return;
+        }
+
+        var name = string.IsNullOrWhiteSpace(NameBox.Text) ? $"{host}:{port}" : NameBox.Text.Trim();
+        SessionViewModel? viewModel = null;
+        var logDirectory = Path.Combine(ProfileStore.AppDirectory, "logs");
+        Directory.CreateDirectory(logDirectory);
+        var logPath = Path.Combine(logDirectory, $"{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.log");
+        StreamWriter? writer = null;
+        try
+        {
+            writer = new StreamWriter(new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.Read,
+                32 * 1024, FileOptions.Asynchronous), new UTF8Encoding(false));
+        }
+        catch (IOException) { }
+
+        var session = new MudSession(name, host, port, async mudEvent =>
+        {
+            if (mudEvent.Kind == MudEventKind.Message)
+                await viewModel!.LogAsync(mudEvent.Text);
+            await _uiQueue.Writer.WriteAsync(new QueuedUiEvent(viewModel!.Id, mudEvent));
+        });
+        viewModel = new SessionViewModel(name, session, writer);
+        _sessions.Add(viewModel);
+        SessionList.SelectedItem = viewModel;
+        StatusText.Text = $"Подключение к {host}:{port}…";
+
+        try
+        {
+            await session.ConnectAsync();
+            await _scripts.DispatchEventAsync("connected", session.Id, name);
+        }
+        catch (Exception ex) when (ex is SocketException or OperationCanceledException or InvalidOperationException)
+        {
+            StatusText.Text = ex.Message;
+        }
+        InputBox.Focus();
+    }
+
+    private void DrainUiQueue()
+    {
+        var count = 0;
+        var announced = false;
+        while (count++ < 250 && _uiQueue.Reader.TryRead(out var queued))
+        {
+            var vm = _sessions.FirstOrDefault(s => s.Id == queued.SessionId);
+            if (vm is null) continue;
+            var item = queued.Event;
+
+            if (item.Kind == MudEventKind.Message)
+            {
+                vm.History.Enqueue(item);
+                while (vm.History.Count > 2500) vm.History.Dequeue();
+                if (SessionList.SelectedItem == vm) AppendMessage(item);
+                _ = _scripts.DispatchEventAsync("message", vm.Id, item.Text);
+                if (!announced && (DateTime.UtcNow - _lastAnnouncement).TotalMilliseconds > 300)
+                {
+                    Announce(item.Text);
+                    announced = true;
+                }
+            }
+            else
+            {
+                if (item.Kind == MudEventKind.Connected) vm.DisplayName = "● " + vm.Session.Name;
+                if (item.Kind == MudEventKind.Disconnected) vm.DisplayName = "○ " + vm.Session.Name;
+                if (SessionList.SelectedItem == vm)
+                {
+                    AppendStatus(item.Text, item.Kind == MudEventKind.Error);
+                    StatusText.Text = item.Text;
+                }
+                if (item.Kind == MudEventKind.Connected) _ = _scripts.DispatchEventAsync("connected", vm.Id, item.Text);
+                else if (item.Kind == MudEventKind.Disconnected) _ = _scripts.DispatchEventAsync("disconnected", vm.Id, item.Text);
+                else if (item.Kind == MudEventKind.Gmcp) _ = _scripts.DispatchEventAsync("gmcp", vm.Id, item.Text);
+            }
+        }
+    }
+
+    private void AppendMessage(MudEvent item)
+    {
+        var paragraph = new Paragraph { Margin = new Thickness(0, 0, 0, 3) };
+        var segments = item.Segments ?? [new AnsiSegment(item.Text, null, false)];
+        foreach (var segment in segments)
+        {
+            var brush = segment.Rgb is int rgb
+                ? new SolidColorBrush(Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb))
+                : Brushes.Gainsboro;
+            paragraph.Inlines.Add(new Run(segment.Text)
+            {
+                Foreground = brush,
+                FontWeight = segment.Bold ? FontWeights.Bold : FontWeights.Normal
+            });
+        }
+        Output.Document.Blocks.Add(paragraph);
+        while (Output.Document.Blocks.Count > 2500)
+            Output.Document.Blocks.Remove(Output.Document.Blocks.FirstBlock!);
+        Output.ScrollToEnd();
+    }
+
+    private void AppendStatus(string text, bool error = false)
+    {
+        var paragraph = new Paragraph { Margin = new Thickness(0, 4, 0, 4) };
+        paragraph.Inlines.Add(new Run(text)
+        {
+            Foreground = error ? Brushes.OrangeRed : Brushes.LightSkyBlue,
+            FontWeight = FontWeights.SemiBold
+        });
+        Output.Document.Blocks.Add(paragraph);
+        Output.ScrollToEnd();
+    }
+
+    private void Announce(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        var value = text.Trim();
+        if (value.Length > 320) value = value[..320];
+        LiveAnnouncement.Text = value;
+        _lastAnnouncement = DateTime.UtcNow;
+        var peer = UIElementAutomationPeer.FromElement(LiveAnnouncement)
+                   ?? UIElementAutomationPeer.CreatePeerForElement(LiveAnnouncement);
+        peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+    }
+
+    private void SessionList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        Output.Document = new FlowDocument();
+        if (SessionList.SelectedItem is not SessionViewModel vm) return;
+        foreach (var item in vm.History)
+        {
+            if (item.Kind == MudEventKind.Message) AppendMessage(item);
+            else AppendStatus(item.Text, item.Kind == MudEventKind.Error);
+        }
+        InputBox.Focus();
+    }
+
+    private async void InputBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None)
+        {
+            e.Handled = true;
+            await SendInputAsync();
+        }
+        else if (e.Key == Key.Up && Keyboard.Modifiers == ModifierKeys.None)
+        {
+            if (_commandHistory.Count > 0)
+            {
+                _commandHistoryIndex = Math.Max(0, _commandHistoryIndex - 1);
+                InputBox.Text = _commandHistory[_commandHistoryIndex];
+                InputBox.CaretIndex = InputBox.Text.Length;
+            }
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Down && Keyboard.Modifiers == ModifierKeys.None)
+        {
+            if (_commandHistory.Count > 0)
+            {
+                _commandHistoryIndex = Math.Min(_commandHistory.Count, _commandHistoryIndex + 1);
+                InputBox.Text = _commandHistoryIndex == _commandHistory.Count ? "" : _commandHistory[_commandHistoryIndex];
+                InputBox.CaretIndex = InputBox.Text.Length;
+            }
+            e.Handled = true;
+        }
+    }
+
+    private async Task SendInputAsync()
+    {
+        if (SessionList.SelectedItem is not SessionViewModel vm || !vm.Session.IsConnected)
+        {
+            StatusText.Text = "Сначала подключитесь к серверу.";
+            return;
+        }
+
+        var original = InputBox.Text;
+        if (string.IsNullOrWhiteSpace(original)) return;
+        InputBox.Clear();
+        _commandHistory.Add(original);
+        if (_commandHistory.Count > 200) _commandHistory.RemoveAt(0);
+        _commandHistoryIndex = _commandHistory.Count;
+
+        var transformed = await _scripts.TransformInputAsync(vm.Id, original);
+        if (transformed.Handled) return;
+        try
+        {
+            await vm.Session.SendTextAsync(transformed.Text);
+            await _scripts.DispatchEventAsync("command", vm.Id, transformed.Text);
+        }
+        catch (Exception ex) when (ex is SocketException or InvalidOperationException or OperationCanceledException)
+        {
+            StatusText.Text = $"Не удалось отправить команду: {ex.Message}";
+        }
+        InputBox.Focus();
+    }
+
+    private async void Disconnect_Click(object sender, RoutedEventArgs e)
+    {
+        if (SessionList.SelectedItem is SessionViewModel vm)
+        {
+            await vm.Session.DisconnectAsync();
+            StatusText.Text = "Подключение отключено.";
+        }
+    }
+
+    private async void SaveProfile_Click(object sender, RoutedEventArgs e)
+    {
+        var host = HostBox.Text.Trim();
+        if (host.Length == 0 || !int.TryParse(PortBox.Text, out var port) || port is < 1 or > 65535)
+        {
+            StatusText.Text = "Укажите корректные адрес и порт.";
+            return;
+        }
+        var name = string.IsNullOrWhiteSpace(NameBox.Text) ? $"{host}:{port}" : NameBox.Text.Trim();
+        var index = _profiles.FindIndex(p => p.Host.Equals(host, StringComparison.OrdinalIgnoreCase) && p.Port == port);
+        var profile = new ServerProfile(name, host, port);
+        if (index >= 0) _profiles[index] = profile; else _profiles.Add(profile);
+        try
+        {
+            await _profileStore.SaveAsync(_profiles);
+            StatusText.Text = "Профиль сохранён.";
+        }
+        catch (IOException ex) { StatusText.Text = $"Не удалось сохранить профиль: {ex.Message}"; }
+    }
+
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Tab)
+        {
+            if (_sessions.Count > 1)
+                SessionList.SelectedIndex = (SessionList.SelectedIndex + 1) % _sessions.Count;
+            e.Handled = true;
+        }
+        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.W)
+        {
+            Disconnect_Click(this, new RoutedEventArgs());
+            e.Handled = true;
+        }
+        else if (e.Key == Key.F1)
+        {
+            MessageBox.Show(this,
+                "OpenMUD — доступный MUD-клиент.\n\nEnter — отправить команду.\nCtrl+Tab — следующее подключение.\nCtrl+W — отключить выбранную сессию.\n\nЖурналы: AppData\\Roaming\\OpenMUD\\logs. Профили: profiles.json. Perl-скрипт: AppData\\Roaming\\OpenMUD\\scripts\\main.pl.",
+                "Справка OpenMUD", MessageBoxButton.OK, MessageBoxImage.Information);
+            e.Handled = true;
+        }
+    }
+
+    private void HandleScriptAction(JsonElement action)
+    {
+        if (!action.TryGetProperty("type", out var typeElement)) return;
+        var type = typeElement.GetString() ?? "";
+        var id = Guid.Empty;
+        if (action.TryGetProperty("session", out var sessionElement))
+            Guid.TryParse(sessionElement.GetString(), out id);
+        var text = action.TryGetProperty("text", out var textElement) ? textElement.GetString() ?? "" : "";
+
+        Dispatcher.BeginInvoke(async () =>
+        {
+            var vm = _sessions.FirstOrDefault(s => s.Id == id);
+            switch (type)
+            {
+                case "send" when vm is not null && vm.Session.IsConnected:
+                    try { await vm.Session.SendTextAsync(text); }
+                    catch (Exception ex) { StatusText.Text = "Perl send: " + ex.Message; }
+                    break;
+                case "echo" when vm is not null:
+                    await _uiQueue.Writer.WriteAsync(new QueuedUiEvent(vm.Id,
+                        new MudEvent(MudEventKind.Message, text, [new AnsiSegment(text, 0x8EC07C, false)])));
+                    break;
+                case "log":
+                    StatusText.Text = "Perl: " + text;
+                    break;
+                case "timer":
+                    var seconds = action.TryGetProperty("seconds", out var value) ? value.GetInt32() : 1;
+                    _ = RunScriptTimerAsync(Math.Clamp(seconds, 1, 86400), id, text);
+                    break;
+            }
+        });
+    }
+
+    private async Task RunScriptTimerAsync(int seconds, Guid sessionId, string text)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(seconds));
+        await _scripts.DispatchEventAsync("timer", sessionId, text);
+    }
+
+    private async void Window_Closing(object? sender, CancelEventArgs e)
+    {
+        if (_closing) return;
+        e.Cancel = true;
+        _closing = true;
+        _flushTimer.Stop();
+        foreach (var vm in _sessions)
+        {
+            await vm.Session.DisposeAsync();
+            await vm.CloseLogAsync();
+        }
+        await _scripts.DisposeAsync();
+        _uiQueue.Writer.TryComplete();
+        Close();
+    }
+}

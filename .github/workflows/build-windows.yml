@@ -1,0 +1,79 @@
+name: Build OpenMUD Windows x64
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish self-contained Windows x64 executable
+        shell: pwsh
+        run: |
+          dotnet publish src/OpenMUD/OpenMUD.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false -o publish
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
+
+      - name: Download portable Strawberry Perl
+        shell: pwsh
+        run: |
+          $uri = "https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54231_64bit/strawberry-perl-5.42.3.1-64bit-portable.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "strawberry-perl.zip"
+          $dest = Join-Path $env:RUNNER_TEMP "strawberry-perl"
+          Invoke-WebRequest -Uri $uri -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $perlExe = Get-ChildItem -Path $dest -Filter perl.exe -Recurse | Select-Object -First 1
+          if (-not $perlExe) { throw "perl.exe was not found in Strawberry Perl archive" }
+          $perlRoot = Split-Path (Split-Path $perlExe.FullName -Parent) -Parent
+          New-Item -ItemType Directory -Force -Path "publish/perl" | Out-Null
+          Copy-Item -Path (Join-Path $perlRoot "*") -Destination "publish/perl" -Recurse -Force
+          if (-not (Test-Path "publish/perl/bin/perl.exe")) { throw "Perl runtime path was not packaged as publish/perl/bin/perl.exe" }
+
+      - name: Add scripts and quick-start notes
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "publish/scripts" | Out-Null
+          Copy-Item scripts/host.pl publish/scripts/host.pl -Force
+          Copy-Item scripts/example.pl publish/scripts/example.pl -Force
+          Copy-Item scripts/README.md publish/scripts/README.md -Force
+          @(
+            "OpenMUD Windows x64 preview",
+            "Run OpenMUD.exe.",
+            "NVDA support uses standard Windows UI Automation; no NVDA Controller DLL is bundled.",
+            "Perl scripting runs on the bundled portable Strawberry Perl runtime."
+          ) | Set-Content publish/READ-ME-FIRST.txt -Encoding UTF8
+
+      - name: Create portable package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "publish/*" -DestinationPath "OpenMUD-win-x64.zip" -CompressionLevel Optimal
+          Get-Item OpenMUD-win-x64.zip | Format-List Name,Length
+
+      - name: Upload standalone executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenMUD-exe-win-x64
+          path: publish/OpenMUD.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload complete portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenMUD-portable-win-x64
+          path: OpenMUD-win-x64.zip
+          if-no-files-found: error
+          retention-days: 30
