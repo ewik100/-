@@ -11,6 +11,7 @@ public sealed class TelnetCodec
     private readonly List<byte> _subData = [];
     private readonly HashSet<byte> _localEnabled = [];
     private readonly HashSet<byte> _remoteEnabled = [];
+    public bool ServerEcho => _remoteEnabled.Contains(Echo);
 
     public TelnetResult Process(ReadOnlySpan<byte> input)
     {
