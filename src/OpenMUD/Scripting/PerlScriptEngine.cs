@@ -102,7 +102,14 @@ public sealed class PerlScriptEngine : IAsyncDisposable
     public async Task DispatchEventAsync(string eventName, Guid sessionId, string text)
     {
         if (!IsRunning) return;
-        await WriteEventAsync(new { @event = eventName, session = sessionId.ToString("D"), text });
+        try
+        {
+            await WriteEventAsync(new { @event = eventName, session = sessionId.ToString("D"), text });
+        }
+        catch (TimeoutException ex)
+        {
+            StatusChanged?.Invoke("Perl host не принимает события; процесс остановлен: " + ex.Message);
+        }
     }
 
     public async Task<PerlInputResult> TransformInputAsync(Guid sessionId, string text, TimeSpan? timeout = null)
@@ -128,14 +135,27 @@ public sealed class PerlScriptEngine : IAsyncDisposable
     private async Task WriteEventAsync(object payload)
     {
         if (Volatile.Read(ref _stopping) != 0) return;
-        await _writeLock.WaitAsync();
+        if (!await _writeLock.WaitAsync(TimeSpan.FromSeconds(2)))
+            throw new TimeoutException("истекло время ожидания очереди Perl.");
+
         try
         {
             if (Volatile.Read(ref _stopping) != 0) return;
             var process = _process;
             if (process is null || process.HasExited) return;
-            await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(payload));
-            await process.StandardInput.FlushAsync();
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try
+            {
+                var json = JsonSerializer.Serialize(payload);
+                await process.StandardInput.WriteLineAsync(json.AsMemory(), timeout.Token);
+                await process.StandardInput.FlushAsync(timeout.Token);
+            }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+            {
+                try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                throw new TimeoutException("Perl host перестал читать входные события.");
+            }
         }
         finally { _writeLock.Release(); }
     }
@@ -225,29 +245,40 @@ public sealed class PerlScriptEngine : IAsyncDisposable
 
         try
         {
-            // Serialize the shutdown frame with all in-flight script events.
-            await _writeLock.WaitAsync();
-            try
+            var lockAcquired = await _writeLock.WaitAsync(TimeSpan.FromSeconds(2));
+            if (lockAcquired)
             {
-                if (_process is { HasExited: false } process)
+                try
                 {
-                    try
+                    if (_process is { HasExited: false } process)
                     {
-                        await process.StandardInput.WriteLineAsync("{\"event\":\"shutdown\"}");
-                        await process.StandardInput.FlushAsync();
-                        process.StandardInput.Close();
+                        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                        try
+                        {
+                            await process.StandardInput.WriteLineAsync("{\"event\":\"shutdown\"}".AsMemory(), timeout.Token);
+                            await process.StandardInput.FlushAsync(timeout.Token);
+                            process.StandardInput.Close();
+                        }
+                        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+                        {
+                            try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                        }
+                        catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException) { }
                     }
-                    catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException) { }
                 }
+                finally { _writeLock.Release(); }
             }
-            finally { _writeLock.Release(); }
+            else if (_process is { HasExited: false } unresponsiveProcess)
+            {
+                try { unresponsiveProcess.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            }
 
             if (_process is { HasExited: false } runningProcess)
             {
                 try
                 {
                     await runningProcess.WaitForExitAsync()
-                        .WaitAsync(TimeSpan.FromSeconds(2));
+                        .WaitAsync(TimeSpan.FromSeconds(3));
                 }
                 catch (TimeoutException)
                 {
@@ -256,7 +287,7 @@ public sealed class PerlScriptEngine : IAsyncDisposable
                 }
             }
         }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException or ObjectDisposedException) { }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException or ObjectDisposedException or TimeoutException) { }
         finally
         {
             _lifetime.Cancel();
