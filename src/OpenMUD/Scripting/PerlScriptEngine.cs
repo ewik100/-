@@ -147,6 +147,7 @@ public sealed class PerlScriptEngine : IAsyncDisposable
                 catch (JsonException) { StatusChanged?.Invoke("Perl host прислал некорректное JSON-сообщение."); }
             }
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
         {
             StatusChanged?.Invoke($"Perl output остановлен: {ex.Message}");
@@ -227,7 +228,7 @@ public sealed class PerlScriptEngine : IAsyncDisposable
 
             var readers = new[] { _stdoutTask, _stderrTask }.Where(task => task is not null).Cast<Task>();
             try { await Task.WhenAll(readers).WaitAsync(TimeSpan.FromSeconds(2)); }
-            catch (Exception ex) when (ex is TimeoutException or IOException or ObjectDisposedException or InvalidOperationException) { }
+            catch (Exception ex) when (ex is TimeoutException or IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException) { }
 
             _process?.Dispose();
             _readerLifetime?.Dispose();
