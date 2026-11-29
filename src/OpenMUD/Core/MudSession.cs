@@ -123,8 +123,8 @@ public sealed class MudSession : IAsyncDisposable
         await CloseSocketAsync();
         if (_receiveTask is not null)
         {
-            try { await _receiveTask.WaitAsync(TimeSpan.FromSeconds(2)); }
-            catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or ObjectDisposedException) { }
+            try { await _receiveTask; }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException or IOException) { }
         }
     }
 
