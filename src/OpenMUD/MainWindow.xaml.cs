@@ -144,6 +144,7 @@ public partial class MainWindow : Window
     private readonly List<string> _commandHistory = [];
     private int _commandHistoryIndex;
     private readonly CancellationTokenSource _windowLifetime = new();
+    private Task? _backgroundInitializationTask;
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _scriptTimers = new();
 
     public MainWindow()
@@ -166,8 +167,11 @@ public partial class MainWindow : Window
         // Let WPF finish showing and rendering the window before disk and
         // child-process initialization begins.
         Loaded -= MainWindow_Loaded;
-        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,
-            new Action(async () => await InitializeBackgroundServicesAsync()));
+        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+        {
+            if (!_closing)
+                _backgroundInitializationTask = InitializeBackgroundServicesAsync();
+        }));
     }
 
     private async Task InitializeBackgroundServicesAsync()
@@ -616,6 +620,9 @@ public partial class MainWindow : Window
         _closing = true;
         _windowLifetime.Cancel();
         foreach (var timer in _scriptTimers.Values) timer.Cancel();
+        if (_backgroundInitializationTask is not null)
+            await _backgroundInitializationTask;
+
         foreach (var vm in _sessions)
             await vm.DisposeAsync();
         await _scripts.DisposeAsync();
