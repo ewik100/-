@@ -22,6 +22,8 @@ namespace OpenMUD;
 
 public partial class MainWindow : Window
 {
+    private const int MaxSessions = 32;
+    private const int MaxScriptTimers = 256;
     private sealed record QueuedUiEvent(Guid SessionId, MudEvent Event);
 
     private sealed class SessionViewModel : INotifyPropertyChanged
@@ -106,6 +108,13 @@ public partial class MainWindow : Window
 
     private async void Connect_Click(object sender, RoutedEventArgs e)
     {
+        if (_sessions.Count >= MaxSessions)
+        {
+            StatusText.Text = $"Достигнут предел подключений: {MaxSessions}. Отключите или закройте старые сессии.";
+            Announce(StatusText.Text);
+            return;
+        }
+
         var host = HostBox.Text.Trim();
         if (host.Length == 0 || !int.TryParse(PortBox.Text, out var port) || port is < 1 or > 65535)
         {
@@ -220,6 +229,8 @@ public partial class MainWindow : Window
             FontWeight = FontWeights.SemiBold
         });
         Output.Document.Blocks.Add(paragraph);
+        while (Output.Document.Blocks.Count > 2500)
+            Output.Document.Blocks.Remove(Output.Document.Blocks.FirstBlock!);
         Output.ScrollToEnd();
     }
 
@@ -449,6 +460,7 @@ public partial class MainWindow : Window
 
     private async Task RunScriptTimerAsync(int seconds, Guid sessionId, string text)
     {
+        if (_scriptTimers.Count >= MaxScriptTimers) return;
         var timerId = Guid.NewGuid();
         var timerLifetime = CancellationTokenSource.CreateLinkedTokenSource(_windowLifetime.Token);
         if (!_scriptTimers.TryAdd(timerId, timerLifetime)) { timerLifetime.Dispose(); return; }
