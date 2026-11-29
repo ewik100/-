@@ -15,6 +15,9 @@ public sealed class AnsiParser
     public IReadOnlyList<AnsiSegment> Feed(string input)
     {
         var result = new List<AnsiSegment>();
+        StringBuilder? overflowText = null;
+        int? overflowRgb = null;
+        var overflowBold = false;
         foreach (var ch in input)
         {
             if (_insideEscape)
@@ -37,29 +40,41 @@ public sealed class AnsiParser
                 }
                 continue;
             }
-            if (ch == '\u001b') { Flush(result); _insideEscape = true; _escape.Clear(); _escape.Append(ch); }
+            if (ch == '\u001b') { Flush(result, ref overflowText, ref overflowRgb, ref overflowBold); _insideEscape = true; _escape.Clear(); _escape.Append(ch); }
             else if (ch == '\0' || ch == '\a') continue;
             else _plain.Append(ch);
         }
-        Flush(result);
+        Flush(result, ref overflowText, ref overflowRgb, ref overflowBold);
+        if (overflowText is not null)
+            result.Add(new AnsiSegment(overflowText.ToString(), overflowRgb, overflowBold));
         return result;
     }
 
-    private void Flush(List<AnsiSegment> result)
+    private void Flush(
+        List<AnsiSegment> result,
+        ref StringBuilder? overflowText,
+        ref int? overflowRgb,
+        ref bool overflowBold)
     {
         if (_plain.Length == 0) return;
-        var text = _plain.ToString();
-        if (result.Count < MaxSegmentsPerPacket)
+
+        if (result.Count < MaxSegmentsPerPacket - 1)
         {
-            result.Add(new AnsiSegment(text, _rgb, _bold));
+            result.Add(new AnsiSegment(_plain.ToString(), _rgb, _bold));
         }
         else
         {
-            // Preserve all text while limiting the number of WPF runs and
-            // segment objects created by adversarial ANSI-heavy packets.
-            var last = result[^1];
-            result[^1] = new AnsiSegment(last.Text + text, last.Rgb, last.Bold);
+            // Aggregate excess fragments in one builder. This keeps both
+            // retained text and per-packet object allocation bounded.
+            if (overflowText is null)
+            {
+                overflowText = new StringBuilder();
+                overflowRgb = _rgb;
+                overflowBold = _bold;
+            }
+            overflowText.Append(_plain);
         }
+
         _plain.Clear();
     }
 
