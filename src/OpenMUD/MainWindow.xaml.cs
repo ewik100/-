@@ -156,7 +156,20 @@ public partial class MainWindow : Window
         _flushTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
         _flushTimer.Tick += (_, _) => DrainUiQueue();
         _flushTimer.Start();
-        _scripts.StatusChanged += message => Dispatcher.BeginInvoke(() => { StatusText.Text = message; Announce(message); });
+        _scripts.StatusChanged += message =>
+        {
+            if (_closing || Dispatcher.HasShutdownStarted) return;
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_closing) return;
+                    StatusText.Text = message;
+                    Announce(message);
+                }));
+            }
+            catch (InvalidOperationException) { }
+        };
         _scripts.ActionReceived += HandleScriptAction;
         Loaded += MainWindow_Loaded;
         InputBox.Focus();
@@ -567,6 +580,7 @@ public partial class MainWindow : Window
 
     private void HandleScriptAction(JsonElement action)
     {
+        if (_closing || Dispatcher.HasShutdownStarted) return;
         if (!action.TryGetProperty("type", out var typeElement)) return;
         var type = typeElement.GetString() ?? "";
         var id = Guid.Empty;
@@ -574,9 +588,12 @@ public partial class MainWindow : Window
             Guid.TryParse(sessionElement.GetString(), out id);
         var text = action.TryGetProperty("text", out var textElement) ? textElement.GetString() ?? "" : "";
 
-        Dispatcher.BeginInvoke(async () =>
+        try
         {
-            var vm = _sessions.FirstOrDefault(s => s.Id == id);
+            Dispatcher.BeginInvoke(new Action(async () =>
+            {
+                if (_closing) return;
+                var vm = _sessions.FirstOrDefault(s => s.Id == id);
             switch (type)
             {
                 case "send" when vm is not null && vm.Session.IsConnected:
@@ -595,7 +612,9 @@ public partial class MainWindow : Window
                     _ = RunScriptTimerAsync(Math.Clamp(seconds, 1, 86400), id, text);
                     break;
             }
-        });
+            }));
+        }
+        catch (InvalidOperationException) { }
     }
 
     private async Task RunScriptTimerAsync(int seconds, Guid sessionId, string text)
