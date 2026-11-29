@@ -59,6 +59,88 @@ jobs:
             "Perl scripting runs on the bundled portable Strawberry Perl runtime. User scripts remain external .pl files."
           ) | Set-Content publish/READ-ME-FIRST.txt -Encoding UTF8
 
+      - name: Validate bundled Perl runtime and scripts
+        shell: pwsh
+        run: |
+          $perl = (Resolve-Path "publish/perl/bin/perl.exe").Path
+          $version = & $perl -e 'print $^V'
+          if ($LASTEXITCODE -ne 0 -or -not $version) { throw "Bundled Perl runtime failed its startup check" }
+          Write-Host "Bundled Perl runtime: $version"
+          & $perl -c "publish/scripts/host.pl"
+          if ($LASTEXITCODE -ne 0) { throw "scripts/host.pl failed Perl syntax validation" }
+          & $perl -c "publish/scripts/example.pl"
+          if ($LASTEXITCODE -ne 0) { throw "scripts/example.pl failed Perl syntax validation" }
+
+      - name: Smoke-test visible WPF window
+        shell: pwsh
+        run: |
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class OpenMudWindowProbe {
+              [StructLayout(LayoutKind.Sequential)]
+              public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+              [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+              [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+          }
+          "@
+
+          $working = (Resolve-Path "publish").Path
+          $exe = Join-Path $working "OpenMUD.exe"
+          $process = Start-Process -FilePath $exe -WorkingDirectory $working -PassThru
+          $perlProcessId = $null
+          try {
+            $deadline = (Get-Date).AddSeconds(20)
+            $window = [IntPtr]::Zero
+            do {
+              Start-Sleep -Milliseconds 250
+              $process.Refresh()
+              if ($process.HasExited) { throw "OpenMUD exited before creating its main window (exit code $($process.ExitCode))." }
+              $window = $process.MainWindowHandle
+              if ($window -ne [IntPtr]::Zero -and [OpenMudWindowProbe]::IsWindowVisible($window)) { break }
+            } while ((Get-Date) -lt $deadline)
+
+            if ($window -eq [IntPtr]::Zero) { throw "OpenMUD process started but no main window handle appeared." }
+            if (-not [OpenMudWindowProbe]::IsWindowVisible($window)) { throw "OpenMUD main window exists but is not visible." }
+            if ($process.MainWindowTitle -notmatch "доступный MUD-клиент") {
+              throw "Unexpected main window title: $($process.MainWindowTitle)"
+            }
+
+            $rect = New-Object OpenMudWindowProbe+RECT
+            if (-not [OpenMudWindowProbe]::GetWindowRect($window, [ref]$rect)) { throw "Could not read the OpenMUD window bounds." }
+            if (($rect.Right - $rect.Left) -lt 400 -or ($rect.Bottom - $rect.Top) -lt 300) {
+              throw "OpenMUD main window has invalid bounds: $($rect.Right - $rect.Left)x$($rect.Bottom - $rect.Top)."
+            }
+            Write-Host "Visible OpenMUD window detected: $($rect.Right - $rect.Left)x$($rect.Bottom - $rect.Top)."
+
+            Start-Sleep -Seconds 2
+            $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($process.Id)"
+            $perlChild = $children | Where-Object { $_.Name -ieq "perl.exe" } | Select-Object -First 1
+            if (-not $perlChild) { throw "OpenMUD window appeared, but its bundled Perl host process did not start." }
+            $perlProcessId = [int]$perlChild.ProcessId
+            Write-Host "Bundled Perl host process started: PID $perlProcessId."
+          }
+          finally {
+            $process.Refresh()
+            if (-not $process.HasExited) {
+              $null = $process.CloseMainWindow()
+              if (-not $process.WaitForExit(10000)) {
+                Stop-Process -Id $process.Id -Force
+              }
+            }
+          }
+
+          if ($null -ne $perlProcessId) {
+            $childDeadline = (Get-Date).AddSeconds(5)
+            while ((Get-Process -Id $perlProcessId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $childDeadline) {
+              Start-Sleep -Milliseconds 250
+            }
+            if (Get-Process -Id $perlProcessId -ErrorAction SilentlyContinue) {
+              throw "Perl host process $perlProcessId remained after OpenMUD closed."
+            }
+            Write-Host "Perl host process exited cleanly."
+          }
+
       - name: Create portable package
         shell: pwsh
         run: |

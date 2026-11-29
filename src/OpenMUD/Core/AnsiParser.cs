@@ -4,6 +4,7 @@ namespace OpenMUD.Core;
 
 public sealed class AnsiParser
 {
+    private const int MaxSegmentsPerPacket = 512;
     private readonly StringBuilder _plain = new();
     private readonly StringBuilder _escape = new();
     private bool _insideEscape;
@@ -14,11 +15,22 @@ public sealed class AnsiParser
     public IReadOnlyList<AnsiSegment> Feed(string input)
     {
         var result = new List<AnsiSegment>();
+        StringBuilder? overflowText = null;
+        int? overflowRgb = null;
+        var overflowBold = false;
         foreach (var ch in input)
         {
             if (_insideEscape)
             {
                 _escape.Append(ch);
+                if (_escape.Length > 128)
+                {
+                    // Ignore a malformed or unterminated escape sequence rather
+                    // than retaining unbounded data from a remote server.
+                    _insideEscape = false;
+                    _escape.Clear();
+                    continue;
+                }
                 if (_escape.Length == 2 && ch != '[') { _insideEscape = false; _escape.Clear(); continue; }
                 if (_escape.Length >= 3 && ch is >= '@' and <= '~')
                 {
@@ -28,18 +40,41 @@ public sealed class AnsiParser
                 }
                 continue;
             }
-            if (ch == '\u001b') { Flush(result); _insideEscape = true; _escape.Clear(); _escape.Append(ch); }
+            if (ch == '\u001b') { Flush(result, ref overflowText, ref overflowRgb, ref overflowBold); _insideEscape = true; _escape.Clear(); _escape.Append(ch); }
             else if (ch == '\0' || ch == '\a') continue;
             else _plain.Append(ch);
         }
-        Flush(result);
+        Flush(result, ref overflowText, ref overflowRgb, ref overflowBold);
+        if (overflowText is not null)
+            result.Add(new AnsiSegment(overflowText.ToString(), overflowRgb, overflowBold));
         return result;
     }
 
-    private void Flush(List<AnsiSegment> result)
+    private void Flush(
+        List<AnsiSegment> result,
+        ref StringBuilder? overflowText,
+        ref int? overflowRgb,
+        ref bool overflowBold)
     {
         if (_plain.Length == 0) return;
-        result.Add(new AnsiSegment(_plain.ToString(), _rgb, _bold));
+
+        if (result.Count < MaxSegmentsPerPacket - 1)
+        {
+            result.Add(new AnsiSegment(_plain.ToString(), _rgb, _bold));
+        }
+        else
+        {
+            // Aggregate excess fragments in one builder. This keeps both
+            // retained text and per-packet object allocation bounded.
+            if (overflowText is null)
+            {
+                overflowText = new StringBuilder();
+                overflowRgb = _rgb;
+                overflowBold = _bold;
+            }
+            overflowText.Append(_plain);
+        }
+
         _plain.Clear();
     }
 
