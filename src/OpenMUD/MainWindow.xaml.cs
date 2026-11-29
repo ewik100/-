@@ -275,8 +275,11 @@ public partial class MainWindow : Window
         {
             StatusText.Text = ex.Message;
             Announce(ex.Message);
-            _sessions.Remove(viewModel);
-            await viewModel.DisposeAsync();
+            if (viewModel is not null)
+            {
+                _sessions.Remove(viewModel);
+                await viewModel.DisposeAsync();
+            }
         }
         InputBox.Focus();
     }
@@ -459,6 +462,12 @@ public partial class MainWindow : Window
 
         var original = InputBox.Text;
         if (string.IsNullOrWhiteSpace(original)) return;
+        if (original.Length > 16384)
+        {
+            StatusText.Text = "Команда слишком длинная (максимум 16 384 символа).";
+            Announce(StatusText.Text);
+            return;
+        }
         InputBox.Clear();
         _commandHistory.Add(original);
         if (_commandHistory.Count > 200) _commandHistory.RemoveAt(0);
