@@ -67,8 +67,9 @@ public sealed class PerlScriptEngine : IAsyncDisposable
         try
         {
             _process = Process.Start(info) ?? throw new InvalidOperationException("Не удалось запустить Perl.");
-            _stdoutTask = ReadStdoutAsync(_process, _lifetime.Token);
-            _stderrTask = ReadStderrAsync(_process, _lifetime.Token);
+            _readerLifetime = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetime.Token);
+            _stdoutTask = ReadStdoutAsync(_process, _readerLifetime.Token);
+            _stderrTask = ReadStderrAsync(_process, _readerLifetime.Token);
             StatusChanged?.Invoke("Perl scripting активен.");
         }
         catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
@@ -229,6 +230,7 @@ public sealed class PerlScriptEngine : IAsyncDisposable
             catch (Exception ex) when (ex is TimeoutException or IOException or ObjectDisposedException or InvalidOperationException) { }
 
             _process?.Dispose();
+            _readerLifetime?.Dispose();
             _writeLock.Dispose();
             _lifetime.Dispose();
         }
