@@ -13,6 +13,7 @@ public sealed class PerlScriptEngine : IAsyncDisposable
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
     private CancellationTokenSource? _readerLifetime;
+    private int _stopping;
     private readonly ConcurrentDictionary<string, TaskCompletionSource<PerlInputResult>> _inputRequests = new();
     private Process? _process;
     private Task? _stdoutTask;
@@ -20,7 +21,15 @@ public sealed class PerlScriptEngine : IAsyncDisposable
 
     public event Action<string>? StatusChanged;
     public event Action<JsonElement>? ActionReceived;
-    public bool IsRunning => _process is { HasExited: false };
+    public bool IsRunning
+    {
+        get
+        {
+            if (Volatile.Read(ref _stopping) != 0) return false;
+            try { return _process is { HasExited: false }; }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException) { return false; }
+        }
+    }
 
     public async Task StartAsync(CancellationToken token = default)
     {
@@ -109,11 +118,13 @@ public sealed class PerlScriptEngine : IAsyncDisposable
 
     private async Task WriteEventAsync(object payload)
     {
-        var process = _process;
-        if (process is null || process.HasExited) return;
+        if (Volatile.Read(ref _stopping) != 0) return;
         await _writeLock.WaitAsync();
         try
         {
+            if (Volatile.Read(ref _stopping) != 0) return;
+            var process = _process;
+            if (process is null || process.HasExited) return;
             await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(payload));
             await process.StandardInput.FlushAsync();
         }
@@ -195,27 +206,38 @@ public sealed class PerlScriptEngine : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _stopping, 1) != 0) return;
+
         try
         {
-            if (_process is { HasExited: false } process)
+            // Serialize the shutdown frame with all in-flight script events.
+            await _writeLock.WaitAsync();
+            try
+            {
+                if (_process is { HasExited: false } process)
+                {
+                    try
+                    {
+                        await process.StandardInput.WriteLineAsync("{\"event\":\"shutdown\"}");
+                        await process.StandardInput.FlushAsync();
+                        process.StandardInput.Close();
+                    }
+                    catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException) { }
+                }
+            }
+            finally { _writeLock.Release(); }
+
+            if (_process is { HasExited: false } runningProcess)
             {
                 try
                 {
-                    await process.StandardInput.WriteLineAsync("{\"event\":\"shutdown\"}");
-                    await process.StandardInput.FlushAsync();
-                    process.StandardInput.Close();
-                }
-                catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException) { }
-
-                try
-                {
-                    await process.WaitForExitAsync(_lifetime.Token)
+                    await runningProcess.WaitForExitAsync()
                         .WaitAsync(TimeSpan.FromSeconds(2));
                 }
                 catch (TimeoutException)
                 {
-                    try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
-                    await process.WaitForExitAsync();
+                    try { runningProcess.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                    await runningProcess.WaitForExitAsync();
                 }
             }
         }
@@ -233,7 +255,9 @@ public sealed class PerlScriptEngine : IAsyncDisposable
 
             _process?.Dispose();
             _readerLifetime?.Dispose();
-            _writeLock.Dispose();
+            // SemaphoreSlim is managed-only unless its WaitHandle is requested.
+            // Keep it undisposed so a late caller that passed the initial
+            // stopping check cannot race an ObjectDisposedException.
             _lifetime.Dispose();
         }
     }
