@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.IO;
 using System.Net.Sockets;
@@ -472,7 +473,9 @@ public partial class MainWindow : Window
             await vm.CloseLogAsync();
         }
         await _scripts.DisposeAsync();
+        _flushTimer.Stop();
         _uiQueue.Writer.TryComplete();
+        _windowLifetime.Dispose();
         Close();
     }
 }
