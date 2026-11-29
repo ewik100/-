@@ -2,9 +2,7 @@ name: Build OpenMUD Windows x64
 
 on:
   push:
-    branches: [ main, accessibility-first ]
-  pull_request:
-    branches: [ main ]
+    branches: [ main, accessibility-first, fix-windows11-startup ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
@@ -30,6 +28,7 @@ jobs:
         run: |
           dotnet publish src/OpenMUD/OpenMUD.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false -o publish
           if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
+          if (-not (Test-Path "publish/OpenMUD.exe")) { throw "OpenMUD.exe was not produced" }
 
       - name: Download portable Strawberry Perl
         shell: pwsh
@@ -57,7 +56,7 @@ jobs:
             "OpenMUD Windows x64 preview",
             "Run OpenMUD.exe.",
             "NVDA support uses standard Windows UI Automation; no NVDA Controller DLL is bundled.",
-            "Perl scripting runs on the bundled portable Strawberry Perl runtime."
+            "Perl scripting runs on the bundled portable Strawberry Perl runtime. User scripts remain external .pl files."
           ) | Set-Content publish/READ-ME-FIRST.txt -Encoding UTF8
 
       - name: Create portable package

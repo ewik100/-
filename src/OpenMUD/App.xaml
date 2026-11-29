@@ -1,4 +1,4 @@
-<Application x:Class="OpenMUD.App" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+<Application x:Class="OpenMUD.App" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" StartupUri="MainWindow.xaml">
   <Application.Resources>
     <SolidColorBrush x:Key="PanelBrush" Color="#FF202733"/>
     <SolidColorBrush x:Key="AccentBrush" Color="#FF4FA3D9"/>
