@@ -11,6 +11,7 @@ public sealed record PerlInputResult(bool Handled, string Text);
 public sealed class PerlScriptEngine : IAsyncDisposable
 {
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly CancellationTokenSource _lifetime = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<PerlInputResult>> _inputRequests = new();
     private Process? _process;
     private Task? _stdoutTask;
@@ -66,8 +67,8 @@ public sealed class PerlScriptEngine : IAsyncDisposable
         try
         {
             _process = Process.Start(info) ?? throw new InvalidOperationException("Не удалось запустить Perl.");
-            _stdoutTask = ReadStdoutAsync(_process, token);
-            _stderrTask = ReadStderrAsync(_process, token);
+            _stdoutTask = ReadStdoutAsync(_process, _lifetime.Token);
+            _stderrTask = ReadStderrAsync(_process, _lifetime.Token);
             StatusChanged?.Invoke("Perl scripting активен.");
         }
         catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
@@ -193,19 +194,43 @@ public sealed class PerlScriptEngine : IAsyncDisposable
     {
         try
         {
-            if (_process is { HasExited: false })
+            if (_process is { HasExited: false } process)
             {
-                await _process.StandardInput.WriteLineAsync("{\"event\":\"shutdown\"}");
-                _process.StandardInput.Close();
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                await _process.WaitForExitAsync(timeout.Token);
+                try
+                {
+                    await process.StandardInput.WriteLineAsync("{\"event\":\"shutdown\"}");
+                    await process.StandardInput.FlushAsync();
+                    process.StandardInput.Close();
+                }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException) { }
+
+                try
+                {
+                    await process.WaitForExitAsync(_lifetime.Token)
+                        .WaitAsync(TimeSpan.FromSeconds(2));
+                }
+                catch (TimeoutException)
+                {
+                    try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                    await process.WaitForExitAsync();
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException or ObjectDisposedException) { }
         finally
         {
+            _lifetime.Cancel();
+            foreach (var request in _inputRequests.Values)
+                request.TrySetResult(new PerlInputResult(false, string.Empty));
+            _inputRequests.Clear();
+
+            var readers = new[] { _stdoutTask, _stderrTask }.Where(task => task is not null).Cast<Task>();
+            try { await Task.WhenAll(readers).WaitAsync(TimeSpan.FromSeconds(2)); }
+            catch (Exception ex) when (ex is TimeoutException or IOException or ObjectDisposedException or InvalidOperationException) { }
+
             _process?.Dispose();
             _writeLock.Dispose();
+            _lifetime.Dispose();
         }
     }
 }
