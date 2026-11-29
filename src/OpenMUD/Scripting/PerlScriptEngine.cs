@@ -11,6 +11,8 @@ public sealed record PerlInputResult(bool Handled, string Text);
 public sealed class PerlScriptEngine : IAsyncDisposable
 {
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly object _disposeSync = new();
+    private Task? _disposeTask;
     private readonly CancellationTokenSource _lifetime = new();
     private CancellationTokenSource? _readerLifetime;
     private int _stopping;
@@ -33,6 +35,7 @@ public sealed class PerlScriptEngine : IAsyncDisposable
 
     public async Task StartAsync(CancellationToken token = default)
     {
+        if (Volatile.Read(ref _stopping) != 0 || _process is not null) return;
         var perl = FindPerl();
         if (perl is null)
         {
@@ -82,8 +85,14 @@ public sealed class PerlScriptEngine : IAsyncDisposable
             _stderrTask = ReadStderrAsync(_process, _readerLifetime.Token);
             StatusChanged?.Invoke("Perl scripting активен.");
         }
-        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException or ObjectDisposedException)
         {
+            if (_process is { HasExited: false } failedProcess)
+            {
+                try { failedProcess.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            }
+            _process?.Dispose();
+            _process = null;
             StatusChanged?.Invoke($"Perl не запущен: {ex.Message}");
         }
 
@@ -204,9 +213,15 @@ public sealed class PerlScriptEngine : IAsyncDisposable
         return null;
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _stopping, 1) != 0) return;
+        lock (_disposeSync)
+            return new ValueTask(_disposeTask ??= DisposeCoreAsync());
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        Interlocked.Exchange(ref _stopping, 1);
 
         try
         {
