@@ -89,6 +89,9 @@ jobs:
 
             if ($window -eq [IntPtr]::Zero) { throw "OpenMUD process started but no main window handle appeared." }
             if (-not [OpenMudWindowProbe]::IsWindowVisible($window)) { throw "OpenMUD main window exists but is not visible." }
+            if ($process.MainWindowTitle -notmatch "доступный MUD-клиент") {
+              throw "Unexpected main window title: $($process.MainWindowTitle)"
+            }
 
             $rect = New-Object OpenMudWindowProbe+RECT
             if (-not [OpenMudWindowProbe]::GetWindowRect($window, [ref]$rect)) { throw "Could not read the OpenMUD window bounds." }
