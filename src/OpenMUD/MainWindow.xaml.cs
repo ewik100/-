@@ -349,7 +349,7 @@ public partial class MainWindow : Window
             ProfileBox.Items.Refresh();
             StatusText.Text = "Профиль сохранён.";
         }
-        catch (IOException ex) { StatusText.Text = $"Не удалось сохранить профиль: {ex.Message}"; }
+        catch (IOException ex) { StatusText.Text = $"Не удалось сохранить профиль: {ex.Message}"; Announce(StatusText.Text); }
     }
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -450,15 +450,15 @@ public partial class MainWindow : Window
     private async Task RunScriptTimerAsync(int seconds, Guid sessionId, string text)
     {
         var timerId = Guid.NewGuid();
-        using var timerLifetime = CancellationTokenSource.CreateLinkedTokenSource(_windowLifetime.Token);
-        if (!_scriptTimers.TryAdd(timerId, timerLifetime)) return;
+        var timerLifetime = CancellationTokenSource.CreateLinkedTokenSource(_windowLifetime.Token);
+        if (!_scriptTimers.TryAdd(timerId, timerLifetime)) { timerLifetime.Dispose(); return; }
         try
         {
             await Task.Delay(TimeSpan.FromSeconds(seconds), timerLifetime.Token);
             if (!_closing) await _scripts.DispatchEventAsync("timer", sessionId, text);
         }
         catch (OperationCanceledException) { }
-        finally { _scriptTimers.TryRemove(timerId, out _); }
+        finally { _scriptTimers.TryRemove(timerId, out _); timerLifetime.Dispose(); }
     }
 
     private async void Window_Closing(object? sender, CancelEventArgs e)
@@ -466,7 +466,6 @@ public partial class MainWindow : Window
         if (_closing) return;
         e.Cancel = true;
         _closing = true;
-        _flushTimer.Stop();
         _windowLifetime.Cancel();
         foreach (var timer in _scriptTimers.Values) timer.Cancel();
         foreach (var vm in _sessions)
