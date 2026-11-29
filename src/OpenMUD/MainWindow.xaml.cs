@@ -98,12 +98,34 @@ public partial class MainWindow : Window
         InputBox.Focus();
     }
 
-    private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
+    private void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        _profiles.AddRange(await _profileStore.LoadAsync());
-        ProfileBox.ItemsSource = _profiles;
-        StatusText.Text = "Готово. Для подключения укажите адрес и порт.";
-        await _scripts.StartAsync();
+        // Let WPF finish showing and rendering the window before disk and
+        // child-process initialization begins.
+        Loaded -= MainWindow_Loaded;
+        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,
+            new Action(async () => await InitializeBackgroundServicesAsync()));
+    }
+
+    private async Task InitializeBackgroundServicesAsync()
+    {
+        try
+        {
+            _profiles.AddRange(await _profileStore.LoadAsync());
+            ProfileBox.ItemsSource = _profiles;
+            StatusText.Text = "Готово. Для подключения укажите адрес и порт.";
+
+            // Process.Start for the portable Perl runtime is synchronous.
+            // Keep it off the UI thread so a slow runtime cannot hide/freeze
+            // the already-visible client window.
+            await Task.Run(() => _scripts.StartAsync());
+        }
+        catch (Exception exception)
+        {
+            App.WriteStartupDiagnostic(exception, "Background service initialization failed");
+            StatusText.Text = "Клиент открыт, но не удалось запустить одну из фоновых служб.";
+            Announce(StatusText.Text + " " + exception.Message);
+        }
     }
 
     private async void Connect_Click(object sender, RoutedEventArgs e)
