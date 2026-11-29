@@ -9,6 +9,8 @@ binmode STDOUT, ':raw';
 STDOUT->autoflush(1);
 
 my @ALIASES;
+my $MAX_ALIASES = 512;
+my $MAX_ALIAS_TEXT_LENGTH = 4096;
 
 sub _emit {
     my ($type, %payload) = @_;
@@ -39,6 +41,19 @@ sub mud_timer {
 
 sub mud_alias {
     my ($pattern, $replacement) = @_;
+    $pattern //= '';
+    $replacement //= '';
+
+    if (@ALIASES >= $MAX_ALIASES) {
+        mud_log("Alias limit reached ($MAX_ALIASES); additional aliases are ignored.");
+        return;
+    }
+    if (length($pattern) > $MAX_ALIAS_TEXT_LENGTH ||
+        length($replacement) > $MAX_ALIAS_TEXT_LENGTH) {
+        mud_log("Alias rejected: pattern and replacement must not exceed $MAX_ALIAS_TEXT_LENGTH characters.");
+        return;
+    }
+
     eval {
         my $compiled = qr/$pattern/;
         push @ALIASES, { pattern => $compiled, replacement => $replacement };
