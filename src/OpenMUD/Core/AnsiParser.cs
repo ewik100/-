@@ -19,6 +19,14 @@ public sealed class AnsiParser
             if (_insideEscape)
             {
                 _escape.Append(ch);
+                if (_escape.Length > 128)
+                {
+                    // Ignore a malformed or unterminated escape sequence rather
+                    // than retaining unbounded data from a remote server.
+                    _insideEscape = false;
+                    _escape.Clear();
+                    continue;
+                }
                 if (_escape.Length == 2 && ch != '[') { _insideEscape = false; _escape.Clear(); continue; }
                 if (_escape.Length >= 3 && ch is >= '@' and <= '~')
                 {
