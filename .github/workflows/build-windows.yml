@@ -59,6 +59,18 @@ jobs:
             "Perl scripting runs on the bundled portable Strawberry Perl runtime. User scripts remain external .pl files."
           ) | Set-Content publish/READ-ME-FIRST.txt -Encoding UTF8
 
+      - name: Validate bundled Perl runtime and scripts
+        shell: pwsh
+        run: |
+          $perl = (Resolve-Path "publish/perl/bin/perl.exe").Path
+          $version = & $perl -e 'print $^V'
+          if ($LASTEXITCODE -ne 0 -or -not $version) { throw "Bundled Perl runtime failed its startup check" }
+          Write-Host "Bundled Perl runtime: $version"
+          & $perl -c "publish/scripts/host.pl"
+          if ($LASTEXITCODE -ne 0) { throw "scripts/host.pl failed Perl syntax validation" }
+          & $perl -c "publish/scripts/example.pl"
+          if ($LASTEXITCODE -ne 0) { throw "scripts/example.pl failed Perl syntax validation" }
+
       - name: Smoke-test visible WPF window
         shell: pwsh
         run: |
