@@ -125,7 +125,7 @@ public sealed class PerlScriptEngine : IAsyncDisposable
         {
             while (!token.IsCancellationRequested)
             {
-                var line = await process.StandardOutput.ReadLineAsync();
+                var line = await process.StandardOutput.ReadLineAsync(token);
                 if (line is null) break;
                 try
                 {
@@ -159,12 +159,12 @@ public sealed class PerlScriptEngine : IAsyncDisposable
         {
             while (!token.IsCancellationRequested)
             {
-                var line = await process.StandardError.ReadLineAsync();
+                var line = await process.StandardError.ReadLineAsync(token);
                 if (line is null) break;
                 StatusChanged?.Invoke("Perl: " + line);
             }
         }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException) { }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException) { }
     }
 
     private static string? FindPerl()
