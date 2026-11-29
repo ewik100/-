@@ -12,6 +12,7 @@ public sealed class PerlScriptEngine : IAsyncDisposable
 {
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
+    private CancellationTokenSource? _readerLifetime;
     private readonly ConcurrentDictionary<string, TaskCompletionSource<PerlInputResult>> _inputRequests = new();
     private Process? _process;
     private Task? _stdoutTask;
