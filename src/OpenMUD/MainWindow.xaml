@@ -54,7 +54,7 @@
                      Foreground="#FFEAF0F6" BorderBrush="#FF354252" BorderThickness="1"
                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
                      FontFamily="Consolas" FontSize="14" AutomationProperties.Name="История сообщений MUD"
-                     AutomationProperties.HelpText="История сообщений выбранного подключения. Используйте стрелки, Page Up, Page Down, Home и End для перемещения по тексту. Ctrl+R повторяет последнее сообщение." IsTabStop="True"/>
+                     AutomationProperties.HelpText="История сообщений выбранного подключения. Используйте стрелки, Page Up, Page Down, Home и End для перемещения по тексту. Ctrl+R повторяет последнее сообщение." AutomationProperties.LiveSetting="Polite" IsTabStop="True"/>
         <DockPanel Grid.Row="1" Margin="0,8,0,0">
           <TextBlock DockPanel.Dock="Top" Text="Команда (Enter — отправить; Ctrl+Tab — переключить подключение)" Margin="0,0,0,4"/>
           <TextBox x:Name="InputBox" MinHeight="42" Padding="8" AcceptsReturn="False" VerticalContentAlignment="Center"
