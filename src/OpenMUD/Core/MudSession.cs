@@ -128,6 +128,7 @@ public sealed class MudSession : IAsyncDisposable
     private async Task DisconnectCoreAsync()
     {
         Interlocked.Exchange(ref _closed, 1);
+        IsConnected = false;
         _lifetime.Cancel();
         await CloseSocketAsync();
         if (_receiveTask is not null)
