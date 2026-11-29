@@ -73,11 +73,12 @@ public partial class MainWindow : Window
     private readonly PerlScriptEngine _scripts = new();
     private readonly List<ServerProfile> _profiles = [];
     private readonly DispatcherTimer _flushTimer;
-    private DateTime _lastAnnouncement = DateTime.MinValue;
     private string _lastMessageText = "";
     private bool _closing;
     private readonly List<string> _commandHistory = [];
     private int _commandHistoryIndex;
+    private readonly CancellationTokenSource _windowLifetime = new();
+    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _scriptTimers = new();
 
     public MainWindow()
     {
@@ -158,7 +159,6 @@ public partial class MainWindow : Window
     private void DrainUiQueue()
     {
         var count = 0;
-        var announced = false;
         while (count++ < 250 && _uiQueue.Reader.TryRead(out var queued))
         {
             var vm = _sessions.FirstOrDefault(s => s.Id == queued.SessionId);
@@ -170,11 +170,8 @@ public partial class MainWindow : Window
                 vm.History.Enqueue(item);
                 while (vm.History.Count > 2500) vm.History.Dequeue();
                 if (SessionList.SelectedItem == vm) AppendMessage(item);
-                if (!announced && (DateTime.UtcNow - _lastAnnouncement).TotalMilliseconds > 300)
-                {
-                    Announce(item.Text);
-                    announced = true;
-                }
+                // Every received message is exposed through UI Automation; never throttle or truncate it.
+                Announce(item.Text);
             }
             else
             {
@@ -184,6 +181,8 @@ public partial class MainWindow : Window
                 {
                     AppendStatus(item.Text, item.Kind == MudEventKind.Error);
                     StatusText.Text = item.Text;
+                if (item.Kind is MudEventKind.Connected or MudEventKind.Disconnected or MudEventKind.Error)
+                    Announce(item.Text);
                 }
             }
         }
@@ -225,11 +224,10 @@ public partial class MainWindow : Window
     private void Announce(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
-        var value = text.Trim();
-        if (value.Length > 320) value = value[..320];
+        // Preserve the complete payload. NVDA receives one UIA live-region event per event.
+        var value = text;
         _lastMessageText = value;
         LiveAnnouncement.Text = value;
-        _lastAnnouncement = DateTime.UtcNow;
         var peer = UIElementAutomationPeer.FromElement(LiveAnnouncement)
                    ?? UIElementAutomationPeer.CreatePeerForElement(LiveAnnouncement);
         peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
@@ -448,8 +446,16 @@ public partial class MainWindow : Window
 
     private async Task RunScriptTimerAsync(int seconds, Guid sessionId, string text)
     {
-        await Task.Delay(TimeSpan.FromSeconds(seconds));
-        await _scripts.DispatchEventAsync("timer", sessionId, text);
+        var timerId = Guid.NewGuid();
+        using var timerLifetime = CancellationTokenSource.CreateLinkedTokenSource(_windowLifetime.Token);
+        if (!_scriptTimers.TryAdd(timerId, timerLifetime)) return;
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(seconds), timerLifetime.Token);
+            if (!_closing) await _scripts.DispatchEventAsync("timer", sessionId, text);
+        }
+        catch (OperationCanceledException) { }
+        finally { _scriptTimers.TryRemove(timerId, out _); }
     }
 
     private async void Window_Closing(object? sender, CancelEventArgs e)
@@ -458,6 +464,8 @@ public partial class MainWindow : Window
         e.Cancel = true;
         _closing = true;
         _flushTimer.Stop();
+        _windowLifetime.Cancel();
+        foreach (var timer in _scriptTimers.Values) timer.Cancel();
         foreach (var vm in _sessions)
         {
             await vm.Session.DisposeAsync();
