@@ -4,6 +4,7 @@ namespace OpenMUD.Core;
 
 public sealed class AnsiParser
 {
+    private const int MaxSegmentsPerPacket = 512;
     private readonly StringBuilder _plain = new();
     private readonly StringBuilder _escape = new();
     private bool _insideEscape;
@@ -47,7 +48,18 @@ public sealed class AnsiParser
     private void Flush(List<AnsiSegment> result)
     {
         if (_plain.Length == 0) return;
-        result.Add(new AnsiSegment(_plain.ToString(), _rgb, _bold));
+        var text = _plain.ToString();
+        if (result.Count < MaxSegmentsPerPacket)
+        {
+            result.Add(new AnsiSegment(text, _rgb, _bold));
+        }
+        else
+        {
+            // Preserve all text while limiting the number of WPF runs and
+            // segment objects created by adversarial ANSI-heavy packets.
+            var last = result[^1];
+            result[^1] = new AnsiSegment(last.Text + text, last.Rgb, last.Bold);
+        }
         _plain.Clear();
     }
 
