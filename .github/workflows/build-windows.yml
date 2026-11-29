@@ -59,6 +59,54 @@ jobs:
             "Perl scripting runs on the bundled portable Strawberry Perl runtime. User scripts remain external .pl files."
           ) | Set-Content publish/READ-ME-FIRST.txt -Encoding UTF8
 
+      - name: Smoke-test visible WPF window
+        shell: pwsh
+        run: |
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class OpenMudWindowProbe {
+              [StructLayout(LayoutKind.Sequential)]
+              public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+              [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+              [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+          }
+          "@
+
+          $working = (Resolve-Path "publish").Path
+          $exe = Join-Path $working "OpenMUD.exe"
+          $process = Start-Process -FilePath $exe -WorkingDirectory $working -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(20)
+            $window = [IntPtr]::Zero
+            do {
+              Start-Sleep -Milliseconds 250
+              $process.Refresh()
+              if ($process.HasExited) { throw "OpenMUD exited before creating its main window (exit code $($process.ExitCode))." }
+              $window = $process.MainWindowHandle
+              if ($window -ne [IntPtr]::Zero -and [OpenMudWindowProbe]::IsWindowVisible($window)) { break }
+            } while ((Get-Date) -lt $deadline)
+
+            if ($window -eq [IntPtr]::Zero) { throw "OpenMUD process started but no main window handle appeared." }
+            if (-not [OpenMudWindowProbe]::IsWindowVisible($window)) { throw "OpenMUD main window exists but is not visible." }
+
+            $rect = New-Object OpenMudWindowProbe+RECT
+            if (-not [OpenMudWindowProbe]::GetWindowRect($window, [ref]$rect)) { throw "Could not read the OpenMUD window bounds." }
+            if (($rect.Right - $rect.Left) -lt 400 -or ($rect.Bottom - $rect.Top) -lt 300) {
+              throw "OpenMUD main window has invalid bounds: $($rect.Right - $rect.Left)x$($rect.Bottom - $rect.Top)."
+            }
+            Write-Host "Visible OpenMUD window detected: $($rect.Right - $rect.Left)x$($rect.Bottom - $rect.Top)."
+          }
+          finally {
+            $process.Refresh()
+            if (-not $process.HasExited) {
+              $null = $process.CloseMainWindow()
+              if (-not $process.WaitForExit(10000)) {
+                Stop-Process -Id $process.Id -Force
+              }
+            }
+          }
+
       - name: Create portable package
         shell: pwsh
         run: |
