@@ -24,16 +24,27 @@ public partial class MainWindow : Window
 {
     private const int MaxSessions = 32;
     private const int MaxScriptTimers = 256;
+    private const int MaxOutputBlocks = 2500;
+    private const long MaxOutputBytes = 2 * 1024 * 1024;
     private sealed record QueuedUiEvent(Guid SessionId, MudEvent Event);
 
     private sealed class SessionViewModel : INotifyPropertyChanged
     {
+        private const long MaxHistoryBytes = 2 * 1024 * 1024;
+        private readonly object _lifecycleSync = new();
         private string _displayName;
+        private long _historyBytes;
+        private bool _logClosed;
+        private int _disposed;
+        private Task? _closeLogTask;
+        private Task? _disposeTask;
+
         public Guid Id { get; }
         public MudSession Session { get; }
         public Queue<MudEvent> History { get; } = new();
         public StreamWriter? LogWriter { get; }
         public SemaphoreSlim LogLock { get; } = new(1, 1);
+        public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
         public event PropertyChangedEventHandler? PropertyChanged;
 
         public string DisplayName
@@ -47,31 +58,83 @@ public partial class MainWindow : Window
             Id = session.Id; Session = session; LogWriter = logWriter; _displayName = name;
         }
 
+        public void AddHistory(MudEvent item)
+        {
+            History.Enqueue(item);
+            _historyBytes += EstimateEventMemoryBytes(item);
+            while (History.Count > 2500 || _historyBytes > MaxHistoryBytes)
+            {
+                var removed = History.Dequeue();
+                _historyBytes -= EstimateEventMemoryBytes(removed);
+            }
+        }
+
         public async Task LogAsync(string text)
         {
             if (LogWriter is null) return;
             await LogLock.WaitAsync();
-            try { await LogWriter.WriteLineAsync(text); }
+            try
+            {
+                if (!_logClosed) await LogWriter.WriteLineAsync(text);
+            }
             catch (IOException) { }
             finally { LogLock.Release(); }
         }
 
-        public async Task CloseLogAsync()
+        public Task CloseLogAsync()
+        {
+            lock (_lifecycleSync)
+                return _closeLogTask ??= CloseLogCoreAsync();
+        }
+
+        private async Task CloseLogCoreAsync()
         {
             if (LogWriter is null) return;
             await LogLock.WaitAsync();
-            try { await LogWriter.FlushAsync(); await LogWriter.DisposeAsync(); }
-            catch (IOException) { }
-            finally { LogLock.Release(); LogLock.Dispose(); }
+            try
+            {
+                _logClosed = true;
+                await LogWriter.FlushAsync();
+                await LogWriter.DisposeAsync();
+            }
+            catch (IOException) { _logClosed = true; }
+            finally { LogLock.Release(); }
+        }
+
+        public Task DisposeAsync()
+        {
+            lock (_lifecycleSync)
+                return _disposeTask ??= DisposeCoreAsync();
+        }
+
+        private async Task DisposeCoreAsync()
+        {
+            try { await Session.DisposeAsync(); }
+            finally
+            {
+                await CloseLogAsync();
+                Volatile.Write(ref _disposed, 1);
+            }
         }
 
         private void OnPropertyChanged([CallerMemberName] string? name = null) =>
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
     }
 
+    private static long EstimateEventMemoryBytes(MudEvent item)
+    {
+        long size = 128 + item.Text.Length * 2L;
+        if (item.Segments is not null)
+            foreach (var segment in item.Segments)
+                size += 48 + segment.Text.Length * 2L;
+        return size;
+    }
+
     private readonly ObservableCollection<SessionViewModel> _sessions = [];
+    private readonly Queue<long> _outputBlockSizes = new();
+    private long _outputBytes;
     private readonly Channel<QueuedUiEvent> _uiQueue = Channel.CreateBounded<QueuedUiEvent>(
-        new BoundedChannelOptions(8192) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true, SingleWriter = false });
+        new BoundedChannelOptions(1024) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true, SingleWriter = false });
     private readonly ProfileStore _profileStore = new();
     private readonly PerlScriptEngine _scripts = new();
     private readonly List<ServerProfile> _profiles = [];
@@ -130,11 +193,17 @@ public partial class MainWindow : Window
 
     private async void Connect_Click(object sender, RoutedEventArgs e)
     {
-        if (_sessions.Count >= MaxSessions)
+        while (_sessions.Count >= MaxSessions)
         {
-            StatusText.Text = $"Достигнут предел подключений: {MaxSessions}. Отключите или закройте старые сессии.";
-            Announce(StatusText.Text);
-            return;
+            var retired = _sessions.FirstOrDefault(session => session.IsDisposed);
+            if (retired is null)
+            {
+                StatusText.Text = $"Достигнут предел подключений: {MaxSessions}. Сначала отключите лишние активные подключения.";
+                Announce(StatusText.Text);
+                return;
+            }
+
+            _sessions.Remove(retired);
         }
 
         var host = HostBox.Text.Trim();
@@ -147,15 +216,19 @@ public partial class MainWindow : Window
         var name = string.IsNullOrWhiteSpace(ProfileBox.Text) ? $"{host}:{port}" : ProfileBox.Text.Trim();
         SessionViewModel? viewModel = null;
         var logDirectory = Path.Combine(ProfileStore.AppDirectory, "logs");
-        Directory.CreateDirectory(logDirectory);
         var logPath = Path.Combine(logDirectory, $"{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.log");
         StreamWriter? writer = null;
         try
         {
+            Directory.CreateDirectory(logDirectory);
             writer = new StreamWriter(new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.Read,
                 32 * 1024, FileOptions.Asynchronous), new UTF8Encoding(false));
         }
-        catch (IOException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            StatusText.Text = $"Журналирование отключено: {ex.Message}";
+            Announce(StatusText.Text);
+        }
 
         var session = new MudSession(name, host, port, async mudEvent =>
         {
@@ -181,10 +254,12 @@ public partial class MainWindow : Window
         {
             await session.ConnectAsync();
         }
-        catch (Exception ex) when (ex is SocketException or OperationCanceledException or InvalidOperationException)
+        catch (Exception ex) when (ex is SocketException or OperationCanceledException or InvalidOperationException or ArgumentException or IOException)
         {
             StatusText.Text = ex.Message;
             Announce(ex.Message);
+            _sessions.Remove(viewModel);
+            await viewModel.DisposeAsync();
         }
         InputBox.Focus();
     }
@@ -192,6 +267,7 @@ public partial class MainWindow : Window
     private void DrainUiQueue()
     {
         var count = 0;
+        var shouldScroll = false;
         while (count++ < 250 && _uiQueue.Reader.TryRead(out var queued))
         {
             var vm = _sessions.FirstOrDefault(s => s.Id == queued.SessionId);
@@ -200,9 +276,12 @@ public partial class MainWindow : Window
 
             if (item.Kind == MudEventKind.Message)
             {
-                vm.History.Enqueue(item);
-                while (vm.History.Count > 2500) vm.History.Dequeue();
-                if (SessionList.SelectedItem == vm) AppendMessage(item);
+                vm.AddHistory(item);
+                if (SessionList.SelectedItem == vm)
+                {
+                    AppendMessage(item);
+                    shouldScroll = true;
+                }
                 // Every received message is exposed through UI Automation; never throttle or truncate it.
                 Announce(item.Text);
             }
@@ -213,11 +292,26 @@ public partial class MainWindow : Window
                 if (SessionList.SelectedItem == vm)
                 {
                     AppendStatus(item.Text, item.Kind == MudEventKind.Error);
+                    shouldScroll = true;
                     StatusText.Text = item.Text;
+                }
                 if (item.Kind is MudEventKind.Connected or MudEventKind.Disconnected or MudEventKind.Error)
                     Announce(item.Text);
-                }
+                if (item.Kind == MudEventKind.Disconnected)
+                    _ = DisposeSessionQuietlyAsync(vm);
             }
+        }
+
+        if (shouldScroll) Output.ScrollToEnd();
+    }
+
+    private async Task DisposeSessionQuietlyAsync(SessionViewModel vm)
+    {
+        try { await vm.DisposeAsync(); }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            StatusText.Text = $"Ошибка освобождения ресурсов подключения: {ex.Message}";
+            Announce(StatusText.Text);
         }
     }
 
@@ -225,21 +319,28 @@ public partial class MainWindow : Window
     {
         var paragraph = new Paragraph { Margin = new Thickness(0, 0, 0, 3) };
         var segments = item.Segments ?? [new AnsiSegment(item.Text, null, false)];
-        foreach (var segment in segments)
+        if (segments.Count <= 512)
         {
-            var brush = segment.Rgb is int rgb
-                ? new SolidColorBrush(Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb))
-                : Brushes.Gainsboro;
-            paragraph.Inlines.Add(new Run(segment.Text)
+            foreach (var segment in segments)
             {
-                Foreground = brush,
-                FontWeight = segment.Bold ? FontWeights.Bold : FontWeights.Normal
-            });
+                var brush = segment.Rgb is int rgb
+                    ? new SolidColorBrush(Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb))
+                    : Brushes.Gainsboro;
+                paragraph.Inlines.Add(new Run(segment.Text)
+                {
+                    Foreground = brush,
+                    FontWeight = segment.Bold ? FontWeights.Bold : FontWeights.Normal
+                });
+            }
+        }
+        else
+        {
+            // Pathological ANSI streams can fragment one packet into thousands
+            // of tiny runs. Keep the text, but render that packet as plain text.
+            paragraph.Inlines.Add(new Run(item.Text));
         }
         Output.Document.Blocks.Add(paragraph);
-        while (Output.Document.Blocks.Count > 2500)
-            Output.Document.Blocks.Remove(Output.Document.Blocks.FirstBlock!);
-        Output.ScrollToEnd();
+        TrackOutputBlock(EstimateEventMemoryBytes(item));
     }
 
     private void AppendStatus(string text, bool error = false)
@@ -251,9 +352,19 @@ public partial class MainWindow : Window
             FontWeight = FontWeights.SemiBold
         });
         Output.Document.Blocks.Add(paragraph);
-        while (Output.Document.Blocks.Count > 2500)
-            Output.Document.Blocks.Remove(Output.Document.Blocks.FirstBlock!);
-        Output.ScrollToEnd();
+        TrackOutputBlock(128 + text.Length * 2L);
+    }
+
+    private void TrackOutputBlock(long sizeBytes)
+    {
+        _outputBlockSizes.Enqueue(sizeBytes);
+        _outputBytes += sizeBytes;
+        while ((_outputBlockSizes.Count > MaxOutputBlocks || _outputBytes > MaxOutputBytes)
+               && Output.Document.Blocks.FirstBlock is not null)
+        {
+            Output.Document.Blocks.Remove(Output.Document.Blocks.FirstBlock);
+            _outputBytes -= _outputBlockSizes.Dequeue();
+        }
     }
 
     private void Announce(string text)
@@ -280,12 +391,15 @@ public partial class MainWindow : Window
     private void SessionList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         Output.Document = new FlowDocument();
+        _outputBlockSizes.Clear();
+        _outputBytes = 0;
         if (SessionList.SelectedItem is not SessionViewModel vm) return;
         foreach (var item in vm.History)
         {
             if (item.Kind == MudEventKind.Message) AppendMessage(item);
             else AppendStatus(item.Text, item.Kind == MudEventKind.Error);
         }
+        Output.ScrollToEnd();
         InputBox.Focus();
     }
 
@@ -359,7 +473,7 @@ public partial class MainWindow : Window
     {
         if (SessionList.SelectedItem is SessionViewModel vm)
         {
-            await vm.Session.DisconnectAsync();
+            await vm.DisposeAsync();
             StatusText.Text = "Подключение отключено.";
         }
     }
@@ -503,10 +617,7 @@ public partial class MainWindow : Window
         _windowLifetime.Cancel();
         foreach (var timer in _scriptTimers.Values) timer.Cancel();
         foreach (var vm in _sessions)
-        {
-            await vm.Session.DisposeAsync();
-            await vm.CloseLogAsync();
-        }
+            await vm.DisposeAsync();
         await _scripts.DisposeAsync();
         _flushTimer.Stop();
         _uiQueue.Writer.TryComplete();
