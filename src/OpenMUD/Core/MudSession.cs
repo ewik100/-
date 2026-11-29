@@ -11,10 +11,13 @@ public sealed class MudSession : IAsyncDisposable
     private readonly Socket _socket = new(AddressFamily.InterNetworkV6, SocketType.Stream, ProtocolType.Tcp);
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly object _lifecycleSync = new();
     private readonly TelnetCodec _telnet = new();
     private readonly AnsiParser _ansi = new();
     private readonly Decoder _decoder = new UTF8Encoding(false, false).GetDecoder();
     private Task? _receiveTask;
+    private Task? _disconnectTask;
+    private Task? _disposeTask;
     private int _closed;
 
     public Guid Id { get; } = Guid.NewGuid();
@@ -116,9 +119,15 @@ public sealed class MudSession : IAsyncDisposable
 
     private ValueTask Emit(MudEvent item) => _emit(item);
 
-    public async Task DisconnectAsync()
+    public Task DisconnectAsync()
     {
-        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        lock (_lifecycleSync)
+            return _disconnectTask ??= DisconnectCoreAsync();
+    }
+
+    private async Task DisconnectCoreAsync()
+    {
+        Interlocked.Exchange(ref _closed, 1);
         _lifetime.Cancel();
         await CloseSocketAsync();
         if (_receiveTask is not null)
@@ -142,11 +151,26 @@ public sealed class MudSession : IAsyncDisposable
         return Task.CompletedTask;
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
+    {
+        lock (_lifecycleSync)
+            return new ValueTask(_disposeTask ??= DisposeCoreAsync());
+    }
+
+    private async Task DisposeCoreAsync()
     {
         await DisconnectAsync();
-        _sendLock.Dispose();
-        _lifetime.Dispose();
-        _socket.Dispose();
+
+        // A send may already have passed the IsConnected check when shutdown
+        // starts. Wait for it to leave the critical section before disposing
+        // the semaphore; otherwise its finally block could access a disposed lock.
+        await _sendLock.WaitAsync();
+        try { _socket.Dispose(); }
+        finally
+        {
+            _sendLock.Release();
+            _sendLock.Dispose();
+            _lifetime.Dispose();
+        }
     }
 }
