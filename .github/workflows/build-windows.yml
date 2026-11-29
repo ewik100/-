@@ -88,6 +88,7 @@ jobs:
           $working = (Resolve-Path "publish").Path
           $exe = Join-Path $working "OpenMUD.exe"
           $process = Start-Process -FilePath $exe -WorkingDirectory $working -PassThru
+          $perlProcessId = $null
           try {
             $deadline = (Get-Date).AddSeconds(20)
             $window = [IntPtr]::Zero
@@ -111,6 +112,13 @@ jobs:
               throw "OpenMUD main window has invalid bounds: $($rect.Right - $rect.Left)x$($rect.Bottom - $rect.Top)."
             }
             Write-Host "Visible OpenMUD window detected: $($rect.Right - $rect.Left)x$($rect.Bottom - $rect.Top)."
+
+            Start-Sleep -Seconds 2
+            $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($process.Id)"
+            $perlChild = $children | Where-Object { $_.Name -ieq "perl.exe" } | Select-Object -First 1
+            if (-not $perlChild) { throw "OpenMUD window appeared, but its bundled Perl host process did not start." }
+            $perlProcessId = [int]$perlChild.ProcessId
+            Write-Host "Bundled Perl host process started: PID $perlProcessId."
           }
           finally {
             $process.Refresh()
@@ -120,6 +128,17 @@ jobs:
                 Stop-Process -Id $process.Id -Force
               }
             }
+          }
+
+          if ($null -ne $perlProcessId) {
+            $childDeadline = (Get-Date).AddSeconds(5)
+            while ((Get-Process -Id $perlProcessId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $childDeadline) {
+              Start-Sleep -Milliseconds 250
+            }
+            if (Get-Process -Id $perlProcessId -ErrorAction SilentlyContinue) {
+              throw "Perl host process $perlProcessId remained after OpenMUD closed."
+            }
+            Write-Host "Perl host process exited cleanly."
           }
 
       - name: Create portable package
