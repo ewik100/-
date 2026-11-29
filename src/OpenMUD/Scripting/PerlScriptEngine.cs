@@ -110,6 +110,10 @@ public sealed class PerlScriptEngine : IAsyncDisposable
         {
             StatusChanged?.Invoke("Perl host не принимает события; процесс остановлен: " + ex.Message);
         }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException)
+        {
+            StatusChanged?.Invoke("Perl событие не отправлено: " + ex.Message);
+        }
     }
 
     public async Task<PerlInputResult> TransformInputAsync(Guid sessionId, string text, TimeSpan? timeout = null)
