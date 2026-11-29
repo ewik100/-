@@ -90,7 +90,7 @@ public partial class MainWindow : Window
         _flushTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
         _flushTimer.Tick += (_, _) => DrainUiQueue();
         _flushTimer.Start();
-        _scripts.StatusChanged += message => Dispatcher.BeginInvoke(() => StatusText.Text = message);
+        _scripts.StatusChanged += message => Dispatcher.BeginInvoke(() => { StatusText.Text = message; Announce(message); });
         _scripts.ActionReceived += HandleScriptAction;
         Loaded += MainWindow_Loaded;
         InputBox.Focus();
@@ -153,6 +153,7 @@ public partial class MainWindow : Window
         catch (Exception ex) when (ex is SocketException or OperationCanceledException or InvalidOperationException)
         {
             StatusText.Text = ex.Message;
+            Announce(ex.Message);
         }
         InputBox.Focus();
     }
@@ -316,6 +317,7 @@ public partial class MainWindow : Window
         catch (Exception ex) when (ex is SocketException or InvalidOperationException or OperationCanceledException)
         {
             StatusText.Text = $"Не удалось отправить команду: {ex.Message}";
+            Announce(StatusText.Text);
         }
         InputBox.Focus();
     }
