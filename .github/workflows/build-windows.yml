@@ -36,7 +36,7 @@ jobs:
           $uri = "https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54231_64bit/strawberry-perl-5.42.3.1-64bit-portable.zip"
           $zip = Join-Path $env:RUNNER_TEMP "strawberry-perl.zip"
           $dest = Join-Path $env:RUNNER_TEMP "strawberry-perl"
-          Invoke-WebRequest -Uri $zip -OutFile $zip
+          Invoke-WebRequest -Uri $uri -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $dest -Force
           $perlExe = Get-ChildItem -Path $dest -Filter perl.exe -Recurse | Select-Object -First 1
           if (-not $perlExe) { throw "perl.exe was not found in Strawberry Perl archive" }
